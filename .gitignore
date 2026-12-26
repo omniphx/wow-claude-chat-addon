@@ -1,0 +1,4 @@
+bridge/.venv/
+bridge/state/
+bridge/config.json
+__pycache__/

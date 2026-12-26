@@ -1,0 +1,559 @@
+"""End-to-end tests: the real addon code running in Lua 5.1 against a
+stand-in game client, talking to the real bridge code through real files.
+
+    uv run --with lupa --with pillow python tests/test_all.py
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import shutil
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+import lupa.lua51 as lupa
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "bridge"))
+sys.path.insert(0, str(ROOT))
+
+import beacon  # noqa: E402
+import brain  # noqa: E402
+import bridge  # noqa: E402
+import install  # noqa: E402
+
+ADDON = ROOT / "addon" / "ClaudeChat"
+bridge.log = lambda text: None
+
+
+def toc_files() -> list[str]:
+    lines = (ADDON / "ClaudeChat.toc").read_text().splitlines()
+    return [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+
+
+class Game:
+    """One UI session of the game with the addon loaded."""
+
+    def __init__(self, wow_dir: Path, saved: dict | None = None, screen=(1920, 1080), windows: dict | None = None):
+        self.wow_dir = wow_dir
+        self.lua = lupa.LuaRuntime(unpack_returned_tuples=True)
+        self.lua.execute((ROOT / "tests" / "wowstub.lua").read_text())
+        self.g = self.lua.globals()
+        self.stub = self.g.STUB
+        self.stub.screenW, self.stub.screenH = screen
+        self.stub.epoch = time.time() - 1000  # the stub's clock starts at 1000
+        # Stub widgets answer every unknown field with a function; rawget
+        # reads what was actually stored.
+        self.raw = self.lua.eval("rawget")
+        addons = self.wow_dir / "Interface" / "AddOns"
+        for slot in sorted(p.name for p in addons.glob("ClaudeChat_Slot*")):
+            self.lua.eval("function(name) table.insert(STUB.addons, name) end")(slot)
+
+        def load_slot(name):
+            # Like the game: the file is read from disk when the addon loads,
+            # and an addon loads only once per session.
+            if self.stub.loaded[name]:
+                return True
+            self.lua.execute((addons / name / "inbox.lua").read_text())
+            self.stub.loaded[name] = True
+            return True
+
+        self.stub.LoadSlot = load_slot
+        for number, name in (windows or {}).items():  # chat windows the game restored
+            self.stub.MakeWindow(number, name)
+        if saved is not None:
+            self.lua.execute("ClaudeChatDB = " + bridge.lua_value(saved))
+        self.ns = self.lua.eval("{}")
+        load = self.lua.eval("function(src, name, ns) return assert(loadstring(src, name))('ClaudeChat', ns) end")
+        for name in toc_files():
+            load((ADDON / name).read_text(), "@" + name, self.ns)
+        self.stub.Fire("ADDON_LOADED", "ClaudeChat")
+        self.stub.Fire("PLAYER_ENTERING_WORLD")
+
+    def advance(self, seconds: float) -> None:
+        self.stub.Advance(seconds)
+
+    def slash(self, text: str) -> None:
+        self.g.SlashCmdList["CLAUDECHAT"](text)
+
+    def chat(self) -> list[str]:
+        return list(self.stub.chat.values())
+
+    def slots_used(self) -> int:
+        return len(list(self.stub.loaded.keys()))
+
+    def saved_variables(self) -> dict:
+        """What the game would write to disk at /reload or logout."""
+        db = self.g.ClaudeChatDB
+        pending = [{"id": p.id, "t": p.t, "char": p.char, "full": p.full} for p in db.pending.values()]
+        saved = {"outbox": db.outbox, "pending": pending, "config": dict(db.config.items())}
+        if db.windows is not None:
+            saved["windows"] = dict(db.windows.items())
+            saved["log"] = {char: [list(line.values()) for line in lines.values()] for char, lines in db.log.items()}
+        return saved
+
+    def messages(self, frame) -> list[str]:
+        stored = self.raw(frame, "messages")
+        return list(stored.values()) if stored is not None else []
+
+    def write_saved_variables(self) -> None:
+        folder = self.wow_dir / "WTF" / "Account" / "TEST" / "SavedVariables"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "ClaudeChat.lua").write_text(
+            '\nClaudeChatDB = {\n["outbox"] = "%s",\n["pending"] = {\n},\n}\n' % self.saved_variables()["outbox"]
+        )
+
+    def beacon_frame(self):
+        for frame in self.stub.frames.values():
+            if self.raw(frame, "background") is not None:
+                return frame
+        return None
+
+    def take_screenshot(self, name="WoWScrnShot_122426_123000.jpg", offset=(0, 0), stretch=1.0, **save):
+        """Draw what the screen shows and save it the way the game would."""
+        width, height = self.stub.screenW, self.stub.screenH
+        rng = random.Random(7)
+        scene = Image.frombytes("L", (64, 64), bytes(rng.randrange(256) for _ in range(64 * 64)))
+        image = scene.resize((width, height), Image.BICUBIC).convert("RGB")
+        frame = self.beacon_frame()
+        raw = self.raw
+        if frame is not None and frame.shown:
+            pixel = raw(frame, "scale") * height / 768 * stretch  # screen pixels per frame unit
+            ox, oy = offset
+
+            def box(x, y, w, h):
+                return [round(ox + x * pixel), round(oy + y * pixel), round(ox + (x + w) * pixel) - 1, round(oy + (y + h) * pixel) - 1]
+
+            from PIL import ImageDraw
+
+            draw = ImageDraw.Draw(image)
+            draw.rectangle(box(0, 0, frame.width, frame.height), fill=(0, 0, 0))
+            for region in frame.regions.values():
+                if region.shown and raw(region, "width") and raw(region, "color") is not None:
+                    point = region.points[1]
+                    level = round(region.color[1] * 255)
+                    draw.rectangle(box(point[4], -point[5], region.width, region.height), fill=(level,) * 3)
+        shots = self.wow_dir / "Screenshots"
+        shots.mkdir(exist_ok=True)
+        path = shots / name
+        image.save(path, **save)
+        return path
+
+    def send_frames(self, **screenshot) -> Path | None:
+        """Run the frames in which a beacon is shown and captured."""
+        before = self.stub.screenshots
+        self.advance(0.1)
+        if self.stub.screenshots == before:
+            return None
+        path = self.take_screenshot(**screenshot)
+        self.stub.Fire("SCREENSHOT_SUCCEEDED")
+        return path
+
+
+class FakeClaude:
+    name, model, effort = "fake", "test-model", "low"
+
+    def __init__(self, reply="Head north to the dam."):
+        self.reply, self.calls = reply, []
+
+    def ask(self, history, content):
+        self.calls.append((list(history), content))
+        return self.reply
+
+
+class World:
+    """A temporary game folder with the addon installed, plus a bridge."""
+
+    def __init__(self, slots=40, reply="Head north to the dam."):
+        self.dir = Path(tempfile.mkdtemp(prefix="claudechat-test-"))
+        self.wow = self.dir / "_forever_"
+        (self.wow / "Interface").mkdir(parents=True)
+        install.install(self.wow / "Interface" / "AddOns", slots)
+        self.claude = FakeClaude(reply)
+        self.bridge = bridge.Bridge(self.wow, self.dir / "state", self.claude)
+        (self.dir / "state").mkdir()
+        self.bridge.write_inbox()
+
+    def pump(self) -> None:
+        """One pass of the bridge's main loop, answering whatever arrived."""
+        self.bridge.scan_screenshots()
+        self.bridge.scan_screenshots()  # a file is read once its size has settled
+        self.bridge.scan_saved_variables()
+        while not self.bridge.jobs.empty():
+            self.bridge.work(*self.bridge.jobs.get())
+
+    def close(self) -> None:
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def game_state(content: str) -> dict:
+    return json.loads(content.split("<game_state>\n")[1].split("\n</game_state>")[0])
+
+
+# ---------------------------------------------------------------------------
+
+
+def test_snapshot_reads_the_game():
+    world = World()
+    game = Game(world.wow)
+    sections, hashes, errors = game.ns.Snapshot()
+    assert dict(errors.items()) == {}
+    state = {name: json.loads(text) for name, text in sections.items()}
+    assert state["character"]["name"] == "Thorgrim" and state["character"]["level"] == 23
+    assert state["character"]["money"] == "12g 34s 56c"
+    assert state["location"]["zone"] == "Loch Modan" and state["location"]["coords"] == "46.1, 13.8"
+    assert state["equipment"]["mainHand"] == 'Magician\'s "Staff" (uncommon, ilvl 24, durability 7%)'
+    assert state["bags"]["items"] == ["Light Feather x10", "Rough Arrow x200"] and state["bags"]["freeSlots"] == 9
+    assert state["quests"][1] == {"title": "Rat Catching", "level": 15, "zone": "Loch Modan",
+                                  "readyToTurnIn": True, "objectives": ["Tunnel Rat Ear: 12/12 (done)"]}
+    assert state["skills"] == {"Professions": ["Skinning 96/150", "Leatherworking 80/150"]}
+    assert state["talents"] == {"Beast Mastery": {"points": 6, "chosen": ["Talent 1.1 3/5", "Talent 1.2 3/5"]}}
+    assert state["spells"] == {"Marksmanship": ["Arcane Shot", "Serpent Sting"]}
+    assert state["reputation"] == ["Ironforge: Honored"]
+    assert state["status"]["buffs"] == ["Aspect of the Hawk"] and state["status"]["pet"]["happiness"] == "happy"
+    assert state["target"] == {"name": "Mottled Boar", "level": 22, "creatureType": "Beast", "attitude": "hostile", "healthPercent": 50}
+    assert state["group"]["others"] == [{"name": "Elra", "level": 23, "class": "Priest"}]
+    assert state["addons"] == ["Questie"]
+    assert set(hashes.keys()) == set(sections.keys())
+    game.slash("context")
+    assert "character" in game.chat()[-1] and "Total" in game.chat()[-1]
+    world.close()
+
+
+def test_snapshot_survives_secret_values():
+    world = World()
+    game = Game(world.wow)
+    game.stub.inCombat = True
+    sections, _, errors = game.ns.Snapshot()
+    assert dict(errors.items()) == {}
+    state = {name: json.loads(text) for name, text in sections.items()}
+    assert "health" not in state["status"] and state["status"]["inCombat"] is True
+    assert "name" not in state["target"] and "healthPercent" not in state["target"]
+    assert "strength" not in state["stats"] and state["stats"]["armor"] == 912
+    world.close()
+
+
+def test_beacon_survives_screenshot_formats():
+    world = World()
+    game = Game(world.wow)
+    cases = [
+        dict(format="JPEG", quality=95),
+        dict(format="JPEG", quality=75),
+        dict(format="JPEG", quality=50),
+        dict(format="TGA"),
+        dict(format="PNG"),
+        dict(format="JPEG", quality=90, offset=(0, 37)),  # a strip above the UI
+        dict(format="JPEG", quality=90, offset=(12, 5)),
+        dict(format="PNG", stretch=1.5),  # screenshot larger than the UI's pixels
+        dict(format="JPEG", quality=90, stretch=2.0),
+    ]
+    for index, case in enumerate(cases):
+        game.slash(f"message number {index}: wie komme ich nach Eisenschmiede? \u2603")
+        save = {k: v for k, v in case.items() if k not in ("offset", "stretch")}
+        suffix = {"JPEG": "jpg", "TGA": "tga", "PNG": "png"}[case["format"]]
+        path = game.send_frames(name=f"shot{index}.{suffix}", offset=case.get("offset", (0, 0)),
+                                stretch=case.get("stretch", 1.0), **save)
+        assert path is not None, "no screenshot was requested"
+        payload = beacon.decode(path)
+        assert payload is not None, f"beacon not found: {case}"
+        request = json.loads(payload)
+        assert request["text"].startswith(f"message number {index}") and request["text"].endswith("\u2603"), case
+        assert request["char"] == "Thorgrim-Dreamscythe" and "character" in request["ctx"]
+        assert game.beacon_frame().shown is False, "beacon left on screen"
+    assert dict(game.stub.cvars.items())["screenshotQuality"] == "3", "screenshot quality not restored"
+    world.close()
+
+
+def test_small_cells_and_large_payloads():
+    world = World()
+    game = Game(world.wow, screen=(1280, 720))
+    game.slash("cell 2")
+    game.slash("x" * 1900)
+    path = game.send_frames(name="big.jpg", format="JPEG", quality=95)
+    assert json.loads(beacon.decode(path))["text"] == "x" * 1900
+    world.close()
+
+
+def test_ordinary_screenshots_are_left_alone():
+    world = World()
+    game = Game(world.wow)
+    path = game.take_screenshot(name="mine.jpg", format="JPEG", quality=90)
+    assert beacon.decode(path) is None
+    world.pump()
+    assert path.exists(), "the bridge deleted a screenshot that was not a beacon"
+    world.close()
+
+
+def test_damaged_beacon_is_reported():
+    world = World()
+    game = Game(world.wow)
+    game.advance(5)  # the poll after login
+    game.slash("hello")
+    path = game.send_frames(name="damaged.png", format="PNG")
+    image = Image.open(path).convert("RGB")
+    frame = game.beacon_frame()
+    # Something drawn over part of the grid.
+    image.paste((255, 255, 255), (40, 40, int(frame.width) - 10, int(frame.height) - 10))
+    image.save(path)
+    try:
+        beacon.decode(path)
+        raise AssertionError("expected BeaconError")
+    except beacon.BeaconError:
+        pass
+    world.pump()
+    assert not path.exists() and world.claude.calls == []
+    game.advance(3)
+    assert any("could not read that message" in line for line in game.chat()), game.chat()
+    world.close()
+
+
+def test_conversation_end_to_end():
+    reply = 'Take the **north** road.\nWatch for `troggs` | and "quotes" \\ too.\n\n\n- \u00e9l\u00e9gant'
+    world = World(reply=reply)
+    game = Game(world.wow)
+    game.advance(5)  # the poll after login
+    assert game.slots_used() == 1
+
+    game.slash("how do I get to Ironforge?")
+    assert game.chat()[-1].endswith("You:|r how do I get to Ironforge?")
+    first = game.send_frames()
+    first_size = (game.beacon_frame().width, game.beacon_frame().height)
+    world.pump()
+    assert not first.exists(), "beacon screenshot was not cleaned up"
+    game.advance(3)
+
+    lines = game.chat()[-3:]
+    assert lines[0] == "|cffd97757[Claude]|r Take the north road.", lines
+    assert lines[1] == '   Watch for troggs || and "quotes" \\ too.', lines
+    assert lines[2] == "   - \u00e9l\u00e9gant", lines
+    history, content = world.claude.calls[0]
+    assert history == [] and content.endswith("<player_message>\nhow do I get to Ironforge?\n</player_message>")
+    assert game_state(content)["character"]["name"] == "Thorgrim"
+    assert game.ns.PendingCount() == 0
+
+    # The second message sends only what changed, and Claude still sees it all.
+    game.slash("and after that?")
+    game.send_frames(name="second.jpg")
+    second_size = (game.beacon_frame().width, game.beacon_frame().height)
+    assert second_size[0] * second_size[1] < first_size[0] * first_size[1] / 4, (first_size, second_size)
+    world.pump()
+    game.advance(3)
+    history, content = world.claude.calls[1]
+    assert [m["role"] for m in history] == ["user", "assistant"] and history[0]["content"] == "how do I get to Ironforge?"
+    state = game_state(content)
+    assert state["quests"][0]["title"] == "In Defense of the King's Lands" and "stale_sections" not in state
+    assert game.chat()[-3] == "|cffd97757[Claude]|r Take the north road."
+    assert game.slots_used() <= 5, game.slots_used()
+
+    # Forgetting the conversation.
+    game.slash("reset")
+    game.send_frames(name="third.jpg")
+    world.pump()
+    game.advance(3)
+    assert game.chat()[-1] == "|cffd97757[Claude]|r Conversation cleared. Starting fresh."
+    assert world.bridge.character("Thorgrim-Dreamscythe")["history"] == []
+    world.close()
+
+
+def test_reload_delivers_when_the_beacon_cannot():
+    world = World()
+    game = Game(world.wow)
+    game.slash("mode reload")
+    game.slash("is anyone there?")
+    assert game.stub.reloads == 1 and game.stub.screenshots == 0
+    game.write_saved_variables()
+    saved = game.saved_variables()
+
+    world.pump()
+    reloaded = Game(world.wow, saved=saved)
+    assert reloaded.ns.PendingCount() == 1
+    reloaded.advance(4)
+    assert reloaded.chat()[-1] == "|cffd97757[Claude]|r Head north to the dam.", reloaded.chat()
+    assert reloaded.ns.PendingCount() == 0
+
+    # The same request arriving again (say, by beacon too) is answered once.
+    world.pump()
+    reloaded.write_saved_variables()
+    world.pump()
+    assert len(world.claude.calls) == 1
+    world.close()
+
+
+def test_silent_bridge_is_noticed_without_wasting_slots():
+    world = World()
+    game = Game(world.wow)
+    game.advance(5)
+    game.slash("hello?")
+    game.send_frames()
+    game.advance(60)  # nobody answers
+    assert any("No answer from the bridge" in line for line in game.chat()), game.chat()
+    assert game.slots_used() <= 7, game.slots_used()
+    assert game.ns.PendingCount() == 1  # still queued for a reload
+    world.close()
+
+
+def test_claude_mode_follows_the_enter_key():
+    world = World()
+    game = Game(world.wow)
+    util, stub = game.g.ChatFrameUtil, game.stub
+    game_box = game.g.ChatFrame1EditBox
+    focused = game.lua.eval("function(w) return STUB.focus == w end")
+
+    game.slash("")  # /claude on its own
+    game.advance(0.05)
+    box = game.g.ClaudeChatEditBox
+    assert box.shown and focused(box)
+
+    stub.Type(box, "where is the trainer?")
+    stub.Enter(box)
+    assert not box.shown and game.chat()[-1].endswith("where is the trainer?")
+
+    util.OpenChat(None)  # Enter again: the Claude line, not Say
+    assert box.shown and focused(box) and not game_box.shown
+
+    stub.Type(box, "/")  # a slash command goes to the game's own box
+    assert not box.shown and game_box.shown and game_box.openedWith == "/"
+
+    game_box.ClearFocus(game_box)
+    util.OpenChat(None)
+    assert box.shown, "still in Claude mode after a slash command"
+    stub.Enter(box)  # empty line closes it
+
+    game_box.SetAttribute(game_box, "stickyType", "PARTY")  # the player talked in party chat
+    game_box.SetAttribute(game_box, "chatType", "PARTY")
+    util.OpenChat(None)
+    assert not box.shown and game_box.shown, "Claude mode should end once another channel is used"
+    game_box.ClearFocus(game_box)
+    util.OpenChat(None)
+    assert not box.shown
+    world.close()
+
+
+def test_claude_gets_its_own_chat_window():
+    world = World()
+    game = Game(world.wow)
+    game.advance(5)
+    util, main = game.g.ChatFrameUtil, game.g.ChatFrame1
+
+    game.slash("how do I get to Ironforge?")  # before the window exists: main chat
+    game.send_frames()
+    world.pump()
+    game.advance(3)
+    assert game.messages(main)[-1].endswith("Head north to the dam.")
+    before = len(game.messages(main))
+
+    game.slash("window")
+    window = game.g.ChatFrame4
+    assert window.shown and window.windowName == "Claude"
+    # The conversation so far moves with it.
+    assert game.messages(window)[0].endswith("You:|r how do I get to Ironforge?")
+    assert game.messages(window)[1].endswith("Head north to the dam.")
+
+    # With Claude's tab in front, Enter is the Claude line, under that window.
+    util.OpenChat(None)
+    box = game.g.ClaudeChatEditBox
+    same = game.lua.eval("function(a, b) return a == b end")
+    assert box.shown and same(box.points[1][2], window.editBox)
+    game.stub.Type(box, "and then?")
+    game.stub.Enter(box)
+    assert game.messages(window)[-1].endswith("You:|r and then?")
+    assert len(game.messages(main)) == before, "conversation leaked into the main chat window"
+
+    # Another tab in front: Enter is normal chat, and the reply flashes Claude's tab.
+    game.g.FCF_SelectDockFrame(main)
+    util.OpenChat(None)
+    assert not box.shown and game.g.ChatFrame1EditBox.shown
+    game.g.ChatFrame1EditBox.ClearFocus(game.g.ChatFrame1EditBox)
+    game.send_frames(name="w2.jpg")
+    world.pump()
+    game.advance(3)
+    assert game.messages(window)[-1].endswith("Head north to the dam.") and game.raw(window, "flashing") is True
+    assert len(game.messages(main)) == before
+
+    # /claude brings the tab forward.
+    game.slash("")
+    game.advance(0.05)
+    assert window.shown and box.shown
+
+    # After a /reload the game restores the window, empty; the addon refills it.
+    reloaded = Game(world.wow, saved=game.saved_variables(), windows={4: "Claude"})
+    reloaded.advance(2)
+    restored = reloaded.messages(reloaded.g.ChatFrame4)
+    assert len(restored) == 4 and restored[0].endswith("You:|r how do I get to Ironforge?"), restored
+
+    # A window the player closed, whose number the game reused, is not ours.
+    other = Game(world.wow, saved=game.saved_variables(), windows={4: "Loot"})
+    other.advance(2)
+    other.slash("status")
+    assert other.messages(other.g.ChatFrame4) == [] and "mode instant" in other.messages(other.g.ChatFrame1)[-1]
+
+    game.slash("window off")
+    assert "Claude is back in the main chat window." in game.messages(main)[-1]
+    game.slash("status")
+    assert len(game.messages(main)) == before + 2
+    world.close()
+
+
+def test_inbox_addons_fold_away_in_the_addon_list():
+    world = World(slots=3)
+    addons = world.wow / "Interface" / "AddOns"
+    for number in (1, 2, 3):
+        toc = (addons / f"ClaudeChat_Slot{number:03d}" / f"ClaudeChat_Slot{number:03d}.toc").read_text()
+        assert "## Group: ClaudeChat_Slot001\n" in toc and f"## Category: {install.SLOT_CATEGORY}\n" in toc
+    # The addon list loads after us: fold once it has read its saved states.
+    game = Game(world.wow)
+    assert game.g.ClaudeChatDB.folded is None
+    game.lua.execute("g_addonCategoriesCollapsed = { Chat = true }")
+    game.stub.Fire("ADDON_LOADED", "Blizzard_AddOnList")
+    folds = game.g.g_addonCategoriesCollapsed
+    assert folds[install.SLOT_CATEGORY] is True and folds["Chat"] is True
+    # Folded once only: if the player opens it again, it stays open.
+    folds[install.SLOT_CATEGORY] = None
+    game.stub.Fire("ADDON_LOADED", "Blizzard_AddOnList")
+    game.stub.Fire("PLAYER_ENTERING_WORLD")
+    assert folds[install.SLOT_CATEGORY] is None
+    world.close()
+
+
+def test_lua_strings_cannot_be_broken_out_of():
+    lua = lupa.LuaRuntime()
+    for text in ['plain', 'quote " backslash \\ newline \n tab \t', ']] -- \0 \\" os.exit()', "\u00fcml\u00e4ut \u2603 \U0001f600", "\\0101", ""]:
+        value = lua.eval(bridge.lua_string(text))
+        if isinstance(value, bytes):
+            value = value.decode("utf-8")
+        assert value == text, (text, value)
+    table = lua.eval(bridge.lua_value({"a": [1, 2.5, True, None, "x"], 'k"]': {"n": None, "m": False}}))
+    assert list(table["a"].values()) == [1, 2.5, True, "x"] and table['k"]']["m"] is False
+
+
+def test_replies_are_tidied_for_chat():
+    assert brain.chat_text("## Route\n**Go** to `Ironforge`.\n* first\n* second\n\n\n\n[map](https://x.test/m)") == \
+        "Route\nGo to Ironforge.\n- first\n- second\n\nmap (https://x.test/m)"
+    assert brain.chat_text("2 * 3 = 6 and a_b_c stay") == "2 * 3 = 6 and a_b_c stay"
+
+
+def test_stale_requests_are_not_answered():
+    world = World()
+    world.bridge.receive({"id": "old", "char": "A-B", "t": 1000, "kind": "msg", "text": "hi", "hashes": {}, "ctx": {}}, "reload")
+    assert world.bridge.jobs.empty()
+    world.close()
+
+
+if __name__ == "__main__":
+    tests = [(name, fn) for name, fn in sorted(globals().items()) if name.startswith("test_") and callable(fn)]
+    failed = 0
+    for name, fn in tests:
+        try:
+            fn()
+            print(f"ok    {name}")
+        except Exception:
+            failed += 1
+            print(f"FAIL  {name}")
+            traceback.print_exc()
+    print(f"\n{len(tests) - failed} passed, {failed} failed")
+    sys.exit(1 if failed else 0)
