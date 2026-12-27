@@ -7,6 +7,7 @@ stand-in game client, talking to the real bridge code through real files.
 from __future__ import annotations
 
 import json
+import os
 import random
 import shutil
 import sys
@@ -31,6 +32,10 @@ ADDON = ROOT / "addon" / "ClaudeChat"
 bridge.log = lambda text: None
 
 
+# The tag that starts every line the addon prints: a chat link, like "[Party]".
+TAG = "|cffd97757|Haddon:ClaudeChat:tag|h[Claude]|h|r"
+
+
 def toc_files() -> list[str]:
     lines = (ADDON / "ClaudeChat.toc").read_text().splitlines()
     return [line.strip() for line in lines if line.strip() and not line.startswith("#")]
@@ -39,7 +44,8 @@ def toc_files() -> list[str]:
 class Game:
     """One UI session of the game with the addon loaded."""
 
-    def __init__(self, wow_dir: Path, saved: dict | None = None, screen=(1920, 1080), windows: dict | None = None):
+    def __init__(self, wow_dir: Path, saved: dict | None = None, screen=(1920, 1080), windows: dict | None = None,
+                 game_log=False):
         self.wow_dir = wow_dir
         self.lua = lupa.LuaRuntime(unpack_returned_tuples=True)
         self.lua.execute((ROOT / "tests" / "wowstub.lua").read_text())
@@ -64,6 +70,17 @@ class Game:
             return True
 
         self.stub.LoadSlot = load_slot
+        if game_log:
+            # Like the game: C_Log.LogMessage adds a line to Logs/General.log.
+            logs = self.wow_dir / "Logs"
+            logs.mkdir(exist_ok=True)
+
+            def write_log(text):
+                with (logs / "General.log").open("a") as handle:
+                    handle.write(f"12/26 17:20:27.191  [N][Lua] {text}\n")
+
+            self.stub.WriteLog = write_log
+            self.lua.execute("C_Log = { LogMessage = function(text) STUB.WriteLog(text) end }")
         for number, name in (windows or {}).items():  # chat windows the game restored
             self.stub.MakeWindow(number, name)
         if saved is not None:
@@ -114,15 +131,16 @@ class Game:
                 return frame
         return None
 
-    def take_screenshot(self, name="WoWScrnShot_122426_123000.jpg", offset=(0, 0), stretch=1.0, **save):
-        """Draw what the screen shows and save it the way the game would."""
+    def take_screenshot(self, name="WoWScrnShot_122426_123000.jpg", offset=(0, 0), stretch=1.0, interface=True, **save):
+        """Draw what the screen shows and save it the way the game would.
+        Some games leave the interface, and so the beacon, out."""
         width, height = self.stub.screenW, self.stub.screenH
         rng = random.Random(7)
         scene = Image.frombytes("L", (64, 64), bytes(rng.randrange(256) for _ in range(64 * 64)))
         image = scene.resize((width, height), Image.BICUBIC).convert("RGB")
         frame = self.beacon_frame()
         raw = self.raw
-        if frame is not None and frame.shown:
+        if interface and frame is not None and frame.shown:
             pixel = raw(frame, "scale") * height / 768 * stretch  # screen pixels per frame unit
             ox, oy = offset
 
@@ -142,6 +160,8 @@ class Game:
         shots.mkdir(exist_ok=True)
         path = shots / name
         image.save(path, **save)
+        saved = self.lua.eval("time()")  # the game's clock, which tests move forward
+        os.utime(path, (saved, saved))
         return path
 
     def send_frames(self, **screenshot) -> Path | None:
@@ -181,6 +201,7 @@ class World:
 
     def pump(self) -> None:
         """One pass of the bridge's main loop, answering whatever arrived."""
+        self.bridge.scan_logs()
         self.bridge.scan_screenshots()
         self.bridge.scan_screenshots()  # a file is read once its size has settled
         self.bridge.scan_saved_variables()
@@ -328,7 +349,7 @@ def test_conversation_end_to_end():
     game.advance(3)
 
     lines = game.chat()[-3:]
-    assert lines[0] == "|cffd97757[Claude]|r Take the north road.", lines
+    assert lines[0] == TAG + " Take the north road.", lines
     assert lines[1] == '   Watch for troggs || and "quotes" \\ too.', lines
     assert lines[2] == "   - \u00e9l\u00e9gant", lines
     history, content = world.claude.calls[0]
@@ -347,7 +368,7 @@ def test_conversation_end_to_end():
     assert [m["role"] for m in history] == ["user", "assistant"] and history[0]["content"] == "how do I get to Ironforge?"
     state = game_state(content)
     assert state["quests"][0]["title"] == "In Defense of the King's Lands" and "stale_sections" not in state
-    assert game.chat()[-3] == "|cffd97757[Claude]|r Take the north road."
+    assert game.chat()[-3] == TAG + " Take the north road."
     assert game.slots_used() <= 5, game.slots_used()
 
     # Forgetting the conversation.
@@ -355,7 +376,7 @@ def test_conversation_end_to_end():
     game.send_frames(name="third.jpg")
     world.pump()
     game.advance(3)
-    assert game.chat()[-1] == "|cffd97757[Claude]|r Conversation cleared. Starting fresh."
+    assert game.chat()[-1] == TAG + " Conversation cleared. Starting fresh."
     assert world.bridge.character("Thorgrim-Dreamscythe")["history"] == []
     world.close()
 
@@ -373,7 +394,7 @@ def test_reload_delivers_when_the_beacon_cannot():
     reloaded = Game(world.wow, saved=saved)
     assert reloaded.ns.PendingCount() == 1
     reloaded.advance(4)
-    assert reloaded.chat()[-1] == "|cffd97757[Claude]|r Head north to the dam.", reloaded.chat()
+    assert reloaded.chat()[-1] == TAG + " Head north to the dam.", reloaded.chat()
     assert reloaded.ns.PendingCount() == 0
 
     # The same request arriving again (say, by beacon too) is answered once.
@@ -496,6 +517,110 @@ def test_claude_gets_its_own_chat_window():
     assert "Claude is back in the main chat window." in game.messages(main)[-1]
     game.slash("status")
     assert len(game.messages(main)) == before + 2
+    world.close()
+
+
+def test_claude_tag_moves_the_conversation_to_a_new_window():
+    world = World()
+    game = Game(world.wow)
+    game.advance(5)
+    main = game.g.ChatFrame1
+    game.slash("how do I get to Ironforge?")
+    line = game.messages(main)[-1]
+    assert line.startswith(TAG + " "), line
+
+    # Right-click, as on the game's own "[Party]": Move to New Window.
+    assert game.stub.ClickLink(main, line, "RightButton")
+    menu = game.stub.menu
+    assert menu.title == "Claude" and len(menu["items"]) == 1
+    assert menu["items"][1].text == "Move to New Window" and menu["items"][1].enabled
+    menu["items"][1].Click()
+    window = game.g.ChatFrame4
+    assert window.shown and window.windowName == "Claude"
+    assert game.messages(window)[0].endswith("You:|r how do I get to Ironforge?")
+
+    # With the window open the same menu offers the way back.
+    game.stub.ClickLink(window, game.messages(window)[0], "RightButton")
+    menu = game.stub.menu
+    assert menu["items"][1].text == "Move Back to Main Chat"
+    menu["items"][1].Click()
+    assert game.raw(game.stub.windows, 4) is None
+    assert "Claude is back in the main chat window." in game.messages(main)[-1]
+
+    # No chat window free: the entry is there but greyed out.
+    game.stub.noFreeWindows = True
+    game.stub.ClickLink(main, line, "RightButton")
+    item = game.stub.menu["items"][1]
+    assert item.text == "Move to New Window" and not item.enabled
+    item.Click()
+    assert game.raw(game.stub.windows, 4) is None
+    game.stub.noFreeWindows = False
+
+    # Left-click opens the Claude line, as clicking "[Party]" opens /p.
+    assert game.g.ClaudeChatEditBox is None
+    game.stub.ClickLink(main, line, "LeftButton")
+    game.advance(0.05)
+    assert game.g.ClaudeChatEditBox.shown
+    world.close()
+
+
+def test_game_log_carries_messages_without_screenshots():
+    world = World()
+    game = Game(world.wow, game_log=True)
+    world.pump()  # the bridge sees the addon's hello in the log
+    assert world.bridge.state["chan"]["log"] == 1
+    game.advance(5)  # the poll after loading tells the addon
+    assert game.ns.bridge.chan.log == 1
+
+    used = game.slots_used()
+    game.slash("where should I quest next? \u00e9\u4e16")
+    assert game.send_frames() is None, "no screenshot is taken once the log is known to work"
+    world.pump()
+    asked = world.claude.calls[-1][1]
+    assert "\nwhere should I quest next? \u00e9\u4e16\n</player_message>" in asked
+    assert game_state(asked)["character"]["name"]  # the full snapshot went through the log
+    game.advance(4)
+    assert any("Head north to the dam." in line for line in game.chat())
+    assert game.slots_used() - used == 1, "a reply costs one inbox slot"
+    assert world.bridge.state["chan"] == {"log": 2, "instant": 0, "shotFail": 0}
+
+    # With the bridge gone the addon says so after a single look, and the
+    # message is picked up from the log when the bridge returns.
+    world.bridge.state["chan"]["log"] = 0
+    game.slash("second question")
+    assert game.send_frames() is None
+    game.advance(8)
+    assert any("No answer from the bridge" in line for line in game.chat())
+    game.slash("third question")
+    game.advance(8)
+    assert game.stub.screenshots == 1, "an unproven log is backed up by a screenshot"
+    world.pump()
+    assert [content.split("\n")[-2] for _, content in world.claude.calls[-2:]] == ["second question", "third question"]
+    world.close()
+
+
+def test_screenshots_stop_where_they_leave_out_the_interface():
+    world = World()
+    game = Game(world.wow)
+    game.advance(5)
+    game.slash("first")
+    assert game.send_frames(interface=False) is not None
+    world.pump()
+    assert world.claude.calls == [] and world.bridge.state["chan"]["shotFail"] == 0
+    game.advance(20)
+    assert any("No answer from the bridge" in line for line in game.chat())
+
+    # /reload delivers it, and shows the screenshot to have been useless.
+    game.write_saved_variables()
+    world.pump()
+    assert len(world.claude.calls) == 1 and world.bridge.state["chan"]["shotFail"] == 1
+    assert (world.wow / "Screenshots" / "WoWScrnShot_122426_123000.jpg").exists(), "left for the player to deal with"
+    game = Game(world.wow, saved=game.saved_variables())
+    game.advance(5)
+    assert any("Head north to the dam." in line for line in game.chat())
+    game.slash("second")
+    assert game.send_frames() is None, "no more screenshots"
+    assert any("cannot send instantly" in line for line in game.chat())
     world.close()
 
 

@@ -341,6 +341,47 @@ function FCF_SelectDockFrame(frame)
 	GENERAL_CHAT_DOCK.selected = frame
 end
 function FCF_Close(frame) STUB.windows[frame.id] = nil; frame.shown = false end
+function FCF_CanOpenNewWindow() return not STUB.noFreeWindows end
+MOVE_TO_NEW_WINDOW = "Move to New Window"
+
+-- Chat links. The game passes a click on an "addon" link to the
+-- SetItemRef event, with the link, its text, the mouse button and the frame.
+EventRegistry = { callbacks = {} }
+function EventRegistry:RegisterCallback(event, fn, owner)
+	self.callbacks[event] = self.callbacks[event] or {}
+	table.insert(self.callbacks[event], { fn = fn, owner = owner })
+end
+function EventRegistry:TriggerEvent(event, ...)
+	for _, cb in ipairs(self.callbacks[event] or {}) do cb.fn(cb.owner, ...) end
+end
+LinkUtil = {}
+function LinkUtil.IsLinkHandlerRegistered(linkType) return linkType == "addon" end
+function STUB.ClickLink(frame, text, button)
+	local link = text:match("|H(.-)|h")
+	if link and link:match("^addon:") then
+		EventRegistry:TriggerEvent("SetItemRef", link, text, button, frame)
+		return true
+	end
+	return false
+end
+
+-- Context menus: the last one opened is kept for the tests to click.
+MenuUtil = {}
+function MenuUtil.CreateContextMenu(owner, generator)
+	local menu = { owner = owner, items = {} }
+	local root = {}
+	function root:CreateTitle(text) menu.title = text end
+	function root:CreateButton(text, fn)
+		local item = { text = text, enabled = true }
+		function item:SetEnabled(on) self.enabled = on end
+		function item.Click() if item.enabled then fn() end end
+		menu.items[#menu.items + 1] = item
+		return item
+	end
+	generator(owner, root)
+	STUB.menu = menu
+	return menu
+end
 function FCF_StartAlertFlash(frame) frame.flashing = true end
 
 ChatFrameUtil = {}

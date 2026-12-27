@@ -46,7 +46,7 @@ keys or act in the game.
 |---|---|
 | `/claude` | Start talking to Claude. Enter keeps opening the Claude line until you use another channel (`/s`, `/p`, a whisper reply). |
 | `/claude <message>` | Send one message without changing channel. |
-| `/claude window` | Give Claude its own chat window. It starts as a tab next to General; drag the tab to undock it, like any chat window. While its tab is selected, Enter talks to Claude. `/claude window off` (or closing the window) puts Claude back in the main chat. |
+| `/claude window` | Give Claude its own chat window. It starts as a tab next to General; drag the tab to undock it, like any chat window. While its tab is selected, Enter talks to Claude. `/claude window off` (or closing the window) puts Claude back in the main chat. Right-clicking a `[Claude]` tag in chat offers the same as **Move to New Window**, as the game does for `[Party]`; left-clicking the tag opens the Claude line. |
 | `/claude off` | Leave Claude mode. |
 | `/claude reset` | Make Claude forget the conversation. |
 | `/claude context` | Show what game information is being sent. |
@@ -58,17 +58,26 @@ normal chat box, so `/dance` and macros work as usual.
 
 ## How messages travel
 
-Sending: the addon draws the message as a small grid of grey squares in the
-top-left corner for a moment and takes a screenshot. The bridge reads the grid
-from the screenshot file and deletes that file. Your own screenshots are left
-alone.
+Sending: the addon writes the message, encoded, into the game's own log
+(`Logs/General.log`, through `C_Log.LogMessage`), which the bridge follows.
+Nothing shows on screen. The log is a plain local file that the game starts
+afresh each launch.
+
+Where the game has no such log, the addon instead draws the message as a small
+grid of grey squares in the top-left corner for a moment and takes a
+screenshot; the bridge reads the grid from the file and deletes it. Your own
+screenshots are left alone. Some games leave the interface out of their
+screenshots (WoW Forever on a Mac does). The bridge notices, names the
+screenshots that were wasted, and the addon stops taking them.
 
 Receiving: the bridge writes Claude's reply into the files of the "ClaudeChat
 inbox" addons that the installer creates. The game reads such a file at the
 moment the addon is loaded, so the addon loads one each time it checks for a
-reply. Each can be used once per UI load, so after many messages the addon
-asks for a `/reload` to refill them (250 checks per load by default; change it
-with `python3 install.py --slots 400`). In the game's addon list they sit in
+reply. It times the first check by how long recent replies took, so a reply
+usually costs one. Each can be used once per UI load, so after a very long
+conversation the addon asks for a `/reload` to refill them (250 checks per load
+by default; change it with `python3 install.py --slots 400`). Logging in
+refills them too. In the game's addon list they sit in
 their own "ClaudeChat inboxes" category, which the addon folds shut once; leave
 them enabled.
 
@@ -77,8 +86,9 @@ If a message does not get through (the bridge reports it, or nothing answers),
 variables, which the bridge reads. `/claude mode reload` sends that way every
 time.
 
-If messages often fail to arrive, try `/claude cell 6` (larger squares) or
-`/claude lossless on` (uncompressed screenshots).
+`/claude status` shows which way messages are leaving. For games sending by
+screenshot, if messages often fail to arrive, try `/claude cell 6` (larger
+squares) or `/claude lossless on` (uncompressed screenshots).
 
 ## Bridge options
 

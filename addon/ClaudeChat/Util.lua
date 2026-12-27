@@ -121,6 +121,24 @@ function ns.Hex(s)
 	return (s:gsub(".", hexByte))
 end
 
+-- URL-safe base64 without padding: only letters, digits, "-" and "_", so
+-- the text passes through a log file untouched.
+local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+function ns.Base64(s)
+	local out, n = {}, 0
+	local byte, floor, sub = string.byte, math.floor, string.sub
+	for i = 1, #s, 3 do
+		local a, b, c = byte(s, i, i + 2)
+		local v = a * 65536 + (b or 0) * 256 + (c or 0)
+		local i1, i2, i3, i4 = floor(v / 262144), floor(v / 4096) % 64, floor(v / 64) % 64, v % 64
+		n = n + 1
+		out[n] = sub(B64, i1 + 1, i1 + 1) .. sub(B64, i2 + 1, i2 + 1)
+			.. (b and sub(B64, i3 + 1, i3 + 1) or "") .. (c and sub(B64, i4 + 1, i4 + 1) or "")
+	end
+	return table.concat(out)
+end
+
 -- Same checksum as zlib.adler32, written without the bit library.
 function ns.Adler32(s)
 	local a, b = 1, 0
@@ -163,8 +181,22 @@ function ns.Print(text, r, g, b, keep)
 	end
 end
 
+-- The "[Claude]" tag that starts every line. Where the game supports
+-- addon chat links it is one, like the game's own "[Party]" tag:
+-- left-click opens the Claude line, right-click offers Move to New Window.
+-- Chat.lua handles the clicks.
+ns.LINK = "addon:ClaudeChat:tag"
+
+function ns.Tag()
+	if type(LinkUtil) == "table" and LinkUtil.IsLinkHandlerRegistered and EventRegistry
+		and LinkUtil.IsLinkHandlerRegistered("addon") then
+		return ns.COLOR .. "|H" .. ns.LINK .. "|h[Claude]|h|r"
+	end
+	return ns.COLOR .. "[Claude]|r"
+end
+
 function ns.Note(text)
-	ns.Print(ns.COLOR .. "[Claude]|r |cffaaaaaa" .. text .. "|r")
+	ns.Print(ns.Tag() .. " |cffaaaaaa" .. text .. "|r")
 end
 
 -- This computer's clock, not the realm's: the bridge runs on the same

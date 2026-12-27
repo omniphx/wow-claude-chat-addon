@@ -30,13 +30,13 @@ function ns.ShowReply(reply)
 	if reply.err then
 		ns.Note(ns.Plain(reply.text or "Something went wrong."))
 	else
-		printLines(ns.COLOR .. "[Claude]|r ", reply.text or "", 1, 0.86, 0.76)
+		printLines(ns.Tag() .. " ", reply.text or "", 1, 0.86, 0.76)
 	end
 	ns.AlertWindow()
 end
 
 local function say(text)
-	printLines(ns.COLOR .. "[Claude]|r |cffbbbbbbYou:|r ", text, 0.8, 0.8, 0.8)
+	printLines(ns.Tag() .. " |cffbbbbbbYou:|r ", text, 0.8, 0.8, 0.8)
 	ns.Send("msg", text)
 end
 
@@ -260,9 +260,9 @@ local function status()
 	local left, total = ns.SlotsLeft()
 	local cfg = ns.Config()
 	ns.Note(string.format(
-		"mode %s, cell %dpx%s. Inbox slots left this session: %d of %d. Waiting for replies: %d. Bridge %s.",
-		cfg.mode, cfg.cell, cfg.lossless and ", lossless screenshots" or "", left, total, ns.PendingCount(),
-		ns.bridge and "seen" or "not seen yet"
+		"Sending %s. Inbox slots left this session: %d of %d. Waiting for replies: %d. Bridge %s. (mode %s, cell %dpx%s)",
+		ns.SendPath(), left, total, ns.PendingCount(), ns.bridge and "seen" or "not seen yet",
+		cfg.mode, cfg.cell, cfg.lossless and ", lossless screenshots" or ""
 	))
 end
 
@@ -282,14 +282,77 @@ local function context()
 	end
 end
 
+----------------------------------------------------------------------
+-- Talking, the chat window, and the [Claude] tag
+----------------------------------------------------------------------
+
+local function startTalking()
+	local window = ns.Window()
+	if window and window.isDocked then
+		-- With a docked Claude tab, selecting the tab is the mode.
+		ns.OpenWindow()
+	else
+		enterClaudeMode()
+	end
+	-- The game's box is still closing; open ours once it has.
+	C_Timer.After(0, openBox)
+end
+
+local function moveToWindow()
+	if ns.OpenWindow() then
+		sticky = false
+	end
+end
+
+-- Right-click on the [Claude] tag: the menu the game shows for its own
+-- chat channels, with the same Move to New Window entry.
+local function tagMenu(frame)
+	if not (MenuUtil and MenuUtil.CreateContextMenu) then
+		return
+	end
+	MenuUtil.CreateContextMenu(frame or UIParent, function(_, root)
+		root:CreateTitle("Claude")
+		if ns.Window() then
+			root:CreateButton("Move Back to Main Chat", function()
+				ns.CloseWindow()
+			end)
+		else
+			local button = root:CreateButton(MOVE_TO_NEW_WINDOW or "Move to New Window", function()
+				moveToWindow()
+			end)
+			if FCF_CanOpenNewWindow and not FCF_CanOpenNewWindow() then
+				button:SetEnabled(false)
+			end
+		end
+	end)
+end
+
+-- The game hands clicks on addon chat links to this event.
+if EventRegistry and EventRegistry.RegisterCallback then
+	EventRegistry:RegisterCallback("SetItemRef", function(_, link, _, button, frame)
+		if link ~= ns.LINK then
+			return
+		end
+		local ok, err = pcall(function()
+			if button == "RightButton" then
+				tagMenu(frame)
+			else
+				startTalking()
+			end
+		end)
+		if not ok then
+			ns.Note("Could not open that: " .. ns.Plain(tostring(err)))
+		end
+	end, ns)
+end
+
 local function help()
 	ns.Note("/claude  -  talk to Claude; Enter keeps opening the Claude line until you use another channel")
 	ns.Note("/claude <message>  -  send one message")
-	ns.Note("/claude window  -  give Claude its own chat window (tab); /claude window off closes it")
+	ns.Note("/claude window  -  give Claude its own chat window (tab); /claude window off closes it. Right-clicking a [Claude] tag offers the same.")
 	ns.Note("/claude off | reset | check | status | context")
 	ns.Note("/claude mode instant|reload  -  reload sends by reloading the UI (slower, always works)")
-	ns.Note("/claude cell <2|4|6|8>  -  size of the cells flashed on screen when sending")
-	ns.Note("/claude lossless on|off  -  uncompressed screenshots, if messages fail to arrive")
+	ns.Note("/claude cell <2|4|6|8>, /claude lossless on|off  -  for games that send by screenshot: grid size, uncompressed files")
 end
 
 local function command(msg)
@@ -298,19 +361,9 @@ local function command(msg)
 	local cfg = ns.Config()
 
 	if msg == "" then
-		local window = ns.Window()
-		if window and window.isDocked then
-			-- With a docked Claude tab, selecting the tab is the mode.
-			ns.OpenWindow()
-		else
-			enterClaudeMode()
-		end
-		-- The game's box is still closing; open ours once it has.
-		C_Timer.After(0, openBox)
+		startTalking()
 	elseif lower == "window" then
-		if ns.OpenWindow() then
-			sticky = false
-		end
+		moveToWindow()
 	elseif lower == "window off" or lower == "window close" then
 		ns.CloseWindow()
 	elseif lower == "off" or lower == "exit" then

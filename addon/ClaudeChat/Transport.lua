@@ -1,13 +1,17 @@
 local _, ns = ...
 
--- Addons have no network or file access, so messages travel through two
--- side channels to a bridge program running on the same computer:
+-- Addons have no network or file access, so messages travel through side
+-- channels to a bridge program running on the same computer:
 --
---   out  A "beacon": the request is drawn as a grid of grey cells in the
---        top-left corner for a few frames while the game takes a
---        screenshot. The bridge watches the Screenshots folder, decodes
---        the grid and deletes the file.
---        Fallback: every unanswered request is also kept in the saved
+--   out  The game's log: C_Log.LogMessage appends a line to
+--        Logs/General.log, which the bridge follows. A request goes out
+--        as numbered lines of base64.
+--        Second choice, a "beacon": the request is drawn as a grid of
+--        grey cells in the top-left corner for a few frames while the
+--        game takes a screenshot, which the bridge decodes and deletes.
+--        Used only until the bridge confirms the log reaches it, and
+--        never where screenshots leave out the interface.
+--        Last resort: every unanswered request is also kept in the saved
 --        variables, which the game writes to disk on /reload and logout.
 --
 --   in   The bridge writes its state into the Lua file of many tiny
@@ -20,10 +24,21 @@ local DB
 
 local DEFAULTS = { cell = 4, mode = "instant", lossless = false }
 local PENDING_MAX_AGE = 900 -- seconds before an unanswered request is dropped
-local ACK_TIMEOUT = 9 -- seconds to wait for the bridge to confirm receipt
+local ACK_TIMEOUT = 6 -- seconds to wait for the bridge to confirm receipt
 local REPLY_TIMEOUT = 180 -- seconds of polling before giving up on a reply
 
 ns.bridgeHashes = {}
+
+-- Set when a request written to the game's log drew no answer; cleared when
+-- one does. While set, the log is not relied on alone.
+local logSuspect = false
+
+-- What the bridge has received so far, by channel: log and instant count
+-- requests, shotFail counts screenshots that came out without the beacon.
+local function bridgeChannels()
+	local chan = type(ns.bridge) == "table" and ns.bridge.chan
+	return type(chan) == "table" and chan or {}
+end
 
 function ns.Char()
 	if not ns.char then
@@ -122,6 +137,9 @@ local function processInbox(inbox)
 		local p = DB.pending[i]
 		if p.char == me then
 			local reply = replies[p.id]
+			if (reply or acks[p.id]) and p.logged and not p.drawn then
+				logSuspect = false -- it can only have arrived through the log
+			end
 			if reply then
 				table.remove(DB.pending, i)
 				ns.ShowReply(reply)
@@ -199,6 +217,16 @@ local function schedulePoll(delay)
 end
 ns.SchedulePoll = schedulePoll
 
+-- The first look for a reply waits about as long as the bridge's recent
+-- replies took, so that it usually finds one and costs a single slot.
+local function firstPollDelay()
+	local eta = type(ns.bridge) == "table" and tonumber(ns.bridge.eta)
+	if not eta then
+		return 2.5
+	end
+	return math.max(2, math.min(eta + 0.5, 10))
+end
+
 -- Polls are spent only while something is waiting, and thin out the
 -- longer the wait, since every poll uses up a slot.
 local function afterPoll()
@@ -217,10 +245,17 @@ local function afterPoll()
 	end
 	local age = now - newest.tryAt
 
-	if not anyAcked and age > ACK_TIMEOUT then
+	-- A log already under suspicion gets one look, not a string of them.
+	local patience = (logSuspect and not newest.drawn) and 0 or ACK_TIMEOUT
+	if not anyAcked and age > patience then
 		if not newest.warned then
 			newest.warned = true
-			ns.Note("No answer from the bridge. Is it running? Once it is, /reload delivers your message.")
+			if newest.logged then
+				logSuspect = true
+				ns.Note("No answer from the bridge. Is it running? Start it, then type /claude check (or /reload).")
+			else
+				ns.Note("No answer from the bridge. Is it running? Once it is, /reload delivers your message.")
+			end
 		end
 		return
 	end
@@ -248,6 +283,56 @@ function ns.CheckNow()
 		p.tryAt, p.warned = GetTime(), nil
 	end
 	schedulePoll(0)
+end
+
+----------------------------------------------------------------------
+-- Outbound: the game's log
+----------------------------------------------------------------------
+
+-- Each line: ClaudeChat1 part <id> <n> <of> <adler32 of payload> <base64>
+local LOG_TAG = "ClaudeChat1"
+local LOG_CHUNK = 120 -- base64 characters per line; log lines stay short
+
+local function canLog()
+	return type(C_Log) == "table" and type(C_Log.LogMessage) == "function"
+end
+
+local function logRequest(id, payload)
+	if not canLog() then
+		return false
+	end
+	local data = ns.Base64(payload)
+	local total = math.ceil(#data / LOG_CHUNK)
+	local head = string.format("%s part %s %%d %d %.0f ", LOG_TAG, id, total, ns.Adler32(payload))
+	for i = 1, total do
+		local line = string.format(head, i) .. data:sub((i - 1) * LOG_CHUNK + 1, i * LOG_CHUNK)
+		if not pcall(C_Log.LogMessage, line) then
+			return false
+		end
+	end
+	return true
+end
+
+-- Written once per UI load. If it reaches the bridge straight away, the
+-- bridge says so in the inbox and no screenshot is ever needed.
+local function logHello()
+	if canLog() then
+		pcall(C_Log.LogMessage, string.format("%s hello %d", LOG_TAG, ns.Now()))
+	end
+end
+
+-- How messages are leaving right now, for /claude status.
+function ns.SendPath()
+	local chan = bridgeChannels()
+	local shots = not ((chan.shotFail or 0) > 0 and (chan.instant or 0) == 0)
+	if DB.config.mode == "reload" then
+		return "by reloading the UI"
+	elseif canLog() and (chan.log or 0) > 0 and not logSuspect then
+		return "instantly, through the game log"
+	elseif canLog() then
+		return shots and "by game log and screenshot (neither confirmed yet)" or "through the game log (not confirmed yet)"
+	end
+	return shots and "instantly, by screenshot" or "on /reload only (screenshots here leave out the interface)"
 end
 
 ----------------------------------------------------------------------
@@ -508,7 +593,7 @@ function ns.Send(kind, text)
 		return
 	end
 
-	-- The beacon carries only the sections the bridge does not have yet.
+	-- Sent now with only the sections the bridge does not have yet.
 	local include = {}
 	for name, hash in pairs(hashes) do
 		if ns.bridgeHashes[name] ~= hash then
@@ -516,16 +601,26 @@ function ns.Send(kind, text)
 		end
 	end
 	local payload = encodeRequest(req, sections, hashes, include)
-	if beaconFits(payload) then
+	entry.logged = logRequest(req.id, payload)
+
+	-- A screenshot only while the log is unproven, and not where the game
+	-- has already shown that its screenshots leave the interface out.
+	local chan = bridgeChannels()
+	local logProven = entry.logged and not logSuspect and (chan.log or 0) > 0
+	local shotsWork = not ((chan.shotFail or 0) > 0 and (chan.instant or 0) == 0)
+	if not logProven and shotsWork and beaconFits(payload) then
+		entry.drawn = true
 		beacon.queue[#beacon.queue + 1] = payload
 		startNext()
-		if ns.SlotsLeft() == 0 then
-			ns.Note("Out of inbox slots for this session. Type /reload to see the reply.")
-		else
-			schedulePoll(1.5)
-		end
+	end
+
+	if not entry.logged and not entry.drawn then
+		ns.Note(shotsWork and "That message is too large to send instantly. Type /reload to deliver it."
+			or "This game cannot send instantly. Type /reload to deliver your message.")
+	elseif ns.SlotsLeft() == 0 then
+		ns.Note("Out of inbox slots for this session. Type /reload to see the reply.")
 	else
-		ns.Note("That message is too large to send instantly. Type /reload to deliver it.")
+		schedulePoll(firstPollDelay())
 	end
 end
 
@@ -567,10 +662,11 @@ driver:SetScript("OnEvent", function(_, event, arg1)
 			end
 		end
 		for _, p in ipairs(DB.pending) do
-			p.tryAt, p.warned, p.acked = nil, nil, nil
+			p.tryAt, p.warned, p.acked, p.logged, p.drawn = nil, nil, nil, nil, nil
 		end
 	elseif event == "PLAYER_ENTERING_WORLD" and not ns.started then
 		ns.started = true
+		logHello()
 		foldInboxCategory()
 		expirePending()
 		C_Timer.NewTicker(0.25, onTick)

@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
 """ClaudeChat bridge: carries messages between the game and Claude.
 
-Run it while you play. It watches the game's Screenshots folder for beacons
-drawn by the addon (and the addon's saved variables, written on /reload),
-asks Claude, and writes the replies where the addon can load them.
+Run it while you play. It follows the game's log for messages written by
+the addon (and, as fallbacks, the Screenshots folder for beacons the addon
+draws and the addon's saved variables, written on /reload), asks Claude, and
+writes the replies where the addon can load them.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import queue
 import re
 import shutil
 import sys
+import statistics
 import threading
 import time
+import zlib
 from pathlib import Path
 
 import beacon
@@ -31,6 +35,12 @@ KEEP_ACKS = 60
 HISTORY_MESSAGES = 40  # how much of the conversation Claude is shown
 IMAGE_TYPES = {".jpg", ".jpeg", ".tga", ".png"}
 OUTBOX = re.compile(rb'\["outbox"\]\s*=\s*"([0-9a-f]*)"')
+LOG_TAG = b"ClaudeChat1 "  # starts every line the addon writes to the game's log
+LOG_BACKLOG = 1 << 20  # bytes of existing log read at startup
+PART_TIMEOUT = 20  # seconds before an incomplete logged message is dropped
+PROMPT = 6  # seconds; a message that arrives this soon came through instantly
+SHOT_WINDOW = (-2, 6)  # seconds around a request in which its screenshot is saved
+KEEP_TIMINGS = 9
 
 
 def log(text: str) -> None:
@@ -71,6 +81,14 @@ def lua_value(value) -> str:
     raise TypeError(f"cannot write {type(value).__name__} as Lua")
 
 
+def request_time(rid: str) -> float | None:
+    """Request ids start with the time they were made, in hex."""
+    try:
+        return float(int(rid.split("-")[0], 16))
+    except ValueError:
+        return None
+
+
 def write_atomic(path: Path, text: str) -> None:
     temp = path.with_name(path.name + ".tmp")
     temp.write_text(text, encoding="utf-8")
@@ -87,6 +105,7 @@ class Bridge:
         self.wow_dir = wow_dir
         self.addons_dir = wow_dir / "Interface" / "AddOns"
         self.shots_dir = wow_dir / "Screenshots"
+        self.logs_dir = wow_dir / "Logs"
         self.state_dir = state_dir
         self.state_file = state_dir / "state.json"
         self.backend = backend
@@ -95,12 +114,23 @@ class Bridge:
         self.shot_sizes: dict[str, int] = {}
         self.shots_done: set[str] = set()
         self.saved_mtimes: dict[Path, float] = {}
+        self.plain_shots: dict[str, float] = {}  # screenshots without a beacon, and when they were saved
+        self.log_offsets: dict[Path, int] = {}
+        self.log_tails: dict[Path, bytes] = {}
+        self.parts: dict[str, dict] = {}  # logged messages still arriving
+        self.running = False
         self.state = {"chars": {}, "handled": {}, "replies": [], "err": None, "errAt": None}
         if self.state_file.exists():
             try:
                 self.state.update(json.loads(self.state_file.read_text(encoding="utf-8")))
             except (OSError, json.JSONDecodeError) as error:
                 log(f"Starting with fresh state ({error}).")
+        # Requests received promptly by each channel, and screenshots that
+        # came out without their beacon. The addon picks its channel by these.
+        chan = self.state.setdefault("chan", {})
+        for name in ("log", "instant", "shotFail"):
+            chan.setdefault(name, 0)
+        self.state.setdefault("timings", [])  # seconds recent replies took
 
     # -- state -------------------------------------------------------------
 
@@ -129,6 +159,8 @@ class Bridge:
                 "acks": {rid: True for rid, _ in recent},
                 "replies": self.state["replies"][-KEEP_REPLIES:],
                 "ctx": {name: char["hashes"] for name, char in self.state["chars"].items()},
+                "chan": dict(self.state["chan"]),
+                "eta": round(statistics.median(self.state["timings"]), 1) if self.state["timings"] else None,
                 "err": self.state.get("err"),
                 "errAt": self.state.get("errAt"),
             }
@@ -149,9 +181,12 @@ class Bridge:
             if rid in self.state["handled"]:
                 return
             self.state["handled"][rid] = time.time()
-            if time.time() - float(request.get("t") or 0) > MAX_AGE:
+            age = time.time() - float(request.get("t") or 0)
+            if age > MAX_AGE:
                 self.save()
                 return
+            if source in ("log", "instant") and abs(age) <= PROMPT:
+                self.state["chan"][source] += 1
 
             # Sections the addon left out are ones it believes we hold.
             char = self.character(char_name)
@@ -171,6 +206,8 @@ class Bridge:
                         stale.append(name)
             char["ctx"], char["hashes"] = ctx, {k: v for k, v in kept.items() if v}
             self.save()
+        if source != "instant":
+            self.note_lost_beacons()
         self.write_inbox()  # acknowledges receipt
         log(f"<- {char_name} ({source}): {request.get('text') or request.get('kind')}")
         self.jobs.put((request, stale))
@@ -191,6 +228,8 @@ class Bridge:
             reply.update(text=f"The bridge hit an unexpected error: {error}", err=True)
         with self.lock:
             self.state["replies"] = (self.state["replies"] + [reply])[-KEEP_REPLIES:]
+            if not reply.get("err") and request.get("kind") != "reset":
+                self.state["timings"] = (self.state["timings"] + [round(time.time() - started, 1)])[-KEEP_TIMINGS:]
             self.save()
         self.write_inbox()
         log(f"-> {request.get('char')} ({time.time() - started:.1f}s): {reply['text'][:120]!r}")
@@ -217,6 +256,106 @@ class Bridge:
         return reply
 
     # -- outbound from the game -----------------------------------------------
+
+    def scan_logs(self) -> None:
+        """Read what the game has added to its log files since last time."""
+        if not self.logs_dir.is_dir():
+            return
+        for path in self.logs_dir.glob("*.log"):
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            offset = self.log_offsets.get(path)
+            if offset is None:
+                # At startup, look back a little: a message sent just before
+                # the bridge started still gets its answer.
+                offset = 0 if self.running else max(0, size - LOG_BACKLOG)
+            if size < offset:  # the game starts its logs afresh at launch
+                offset = 0
+                self.log_tails.pop(path, None)
+            self.log_offsets[path] = offset
+            if size == offset:
+                continue
+            try:
+                with path.open("rb") as handle:
+                    handle.seek(offset)
+                    data = handle.read(size - offset)
+            except OSError:
+                continue
+            self.log_offsets[path] = offset + len(data)
+            lines = (self.log_tails.pop(path, b"") + data).split(b"\n")
+            if lines[-1]:
+                self.log_tails[path] = lines[-1][-65536:]  # a line still being written
+            for line in lines[:-1]:
+                at = line.find(LOG_TAG)
+                if at >= 0:
+                    self.read_log_line(line[at + len(LOG_TAG):].decode("ascii", errors="replace").split())
+
+        for rid, entry in list(self.parts.items()):
+            if time.time() - entry["at"] > PART_TIMEOUT:
+                del self.parts[rid]
+                log(f"Dropped a message from the game log: only {len(entry['chunks'])} of {entry['total']} lines arrived.")
+
+    def read_log_line(self, fields: list[str]) -> None:
+        try:
+            if fields[0] == "hello":
+                # Written by the addon as the UI loads. Seeing it straight
+                # away shows that the log reaches us without delay.
+                if abs(time.time() - float(fields[1])) <= PROMPT:
+                    with self.lock:
+                        first = not self.state["chan"]["log"]
+                        self.state["chan"]["log"] += 1
+                        self.save()
+                    self.write_inbox()
+                    if first:
+                        log("The game log reaches the bridge: messages will be sent through it.")
+                return
+            if fields[0] != "part":
+                return
+            rid, number, total, checksum, data = fields[1], int(fields[2]), int(fields[3]), int(fields[4]), fields[5]
+            if rid in self.state["handled"]:
+                return
+            entry = self.parts.setdefault(rid, {"total": total, "sum": checksum, "chunks": {}, "at": time.time()})
+            entry["chunks"][number] = data
+            if len(entry["chunks"]) < entry["total"]:
+                return
+            del self.parts[rid]
+            text = "".join(entry["chunks"][n] for n in range(1, entry["total"] + 1))
+            payload = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+            if zlib.adler32(payload) != entry["sum"]:
+                log("A message in the game log arrived damaged; /reload in game will deliver it.")
+                return
+            request = json.loads(payload.decode("utf-8", errors="replace"))
+        except (IndexError, KeyError, ValueError) as error:
+            log(f"Could not read a ClaudeChat line in the game log: {error}")
+            return
+        if isinstance(request, dict):
+            self.receive(request, "log")
+
+    def note_lost_beacons(self) -> bool:
+        """A screenshot saved as a request was made, yet holding no beacon,
+        means this game leaves the interface out of its screenshots. The
+        addon stops taking them once told. True when this is news."""
+        with self.lock:
+            if self.state["chan"]["shotFail"] or not self.plain_shots:
+                return False
+            times = [t for t in map(request_time, self.state["handled"]) if t]
+            lost = [name for name, saved in self.plain_shots.items()
+                    if any(SHOT_WINDOW[0] <= saved - t <= SHOT_WINDOW[1] for t in times)]
+            if not lost:
+                return False
+            self.state["chan"]["shotFail"] = len(lost)
+            self.save()
+        log(f"This game's screenshots leave out the interface, so they cannot carry messages; the addon will stop "
+            f"taking them. Left behind in {self.shots_dir}: {', '.join(sorted(lost))}")
+        return True
+
+    def remember_plain_shot(self, path: Path) -> None:
+        try:
+            self.plain_shots[path.name] = path.stat().st_mtime
+        except OSError:
+            pass
 
     def scan_screenshots(self) -> None:
         if not self.shots_dir.is_dir():
@@ -255,7 +394,11 @@ class Bridge:
             log(f"Skipping {path.name}: {error}")
             return
         if payload is None:
-            return  # an ordinary screenshot; not ours to touch
+            # An ordinary screenshot; not ours to touch.
+            self.remember_plain_shot(path)
+            if self.note_lost_beacons():
+                self.write_inbox()
+            return
         path.unlink(missing_ok=True)
         try:
             request = json.loads(payload.decode("utf-8", errors="replace"))
@@ -292,15 +435,22 @@ class Bridge:
         slots = self.slot_dirs()
         if not slots:
             sys.exit(f"No ClaudeChat_Slot addons in {self.addons_dir}. Run install.py first.")
-        # Screenshots already on disk are the player's own.
+        # Screenshots already on disk are not read again.
         if self.shots_dir.is_dir():
-            self.shots_done = {p.name for p in self.shots_dir.iterdir()}
+            for path in self.shots_dir.iterdir():
+                self.shots_done.add(path.name)
+                if path.suffix.lower() in IMAGE_TYPES:
+                    self.remember_plain_shot(path)
+        self.note_lost_beacons()
+        self.scan_logs()
+        self.running = True
         self.write_inbox()
         threading.Thread(target=self.worker, daemon=True).start()
         log(f"Bridge running. Game: {self.wow_dir}")
         log(f"Claude via {self.backend.name} ({self.backend.model}, effort {self.backend.effort}); {len(slots)} inbox slots.")
         log("In game, type /claude. Ctrl+C here to stop.")
         while True:
+            self.scan_logs()
             self.scan_screenshots()
             self.scan_saved_variables()
             time.sleep(TICK)
