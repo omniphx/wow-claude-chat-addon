@@ -2,7 +2,8 @@ local _, ns = ...
 
 -- Scripts in Claude's replies. A line that starts with /run or /script gets
 -- a link under it. For everyday things (showing game information, selling
--- grey items, posting an auction, setting a waypoint) the link is [Run] and runs it at once.
+-- grey items, posting an auction, setting a waypoint, equipping an item that
+-- is already bound) the link is [Run] and runs it at once.
 -- Anything else gets [Review script], which opens a box showing the exact
 -- code with a Run button. Several scripts in one reply share one box, with a
 -- Run button each. Nothing runs without a click.
@@ -24,7 +25,7 @@ local RISKY = {
 	"SendMail", "SetSendMailMoney", "AcceptTrade", "SetTradeMoney", "DeleteCursorItem",
 	"SendChatMessage", "GuildDisband", "GuildUninvite", "GuildBank", "PlaceAuctionBid",
 	"PostItem", "PostCommodity", "BuyMerchantItem", "UseContainerItem", "loadstring",
-	"RunScript", "getfenv", "_G",
+	"RunScript", "getfenv", "_G", "AbandonQuest", "EquipItemByName",
 }
 
 ----------------------------------------------------------------------
@@ -144,9 +145,50 @@ local function tokenize(code)
 	end
 end
 
+-- Scripts that act on one quest or item by its number, and nothing else.
+-- Only these exact forms are recognised, so what the box says about them can
+-- be relied on.
+local function bare(code)
+	return (code:gsub("[%s;]", ""))
+end
+
+local function equipTarget(code)
+	local id = bare(code):match("^C_Item%.EquipItemByName%((%d+),?%d*%)$")
+		or bare(code):match("^EquipItemByName%((%d+),?%d*%)$")
+	return tonumber(id)
+end
+
+local function abandonTarget(code)
+	return tonumber(bare(code):match(
+		"^C_QuestLog%.SetSelectedQuest%((%d+)%)C_QuestLog%.SetAbandonQuest%(%)C_QuestLog%.AbandonQuest%(%)$"))
+end
+
+-- True when the item is in the bags and equipping it changes nothing for
+-- good: every copy is already bound, or it is of a kind that never binds.
+local function alreadyBound(id)
+	local found = false
+	for bag = 0, NUM_BAG_SLOTS or 4 do
+		for slot = 1, ns.Clean(C_Container.GetContainerNumSlots(bag)) or 0 do
+			local info = C_Container.GetContainerItemInfo(bag, slot)
+			if info and ns.Clean(info.itemID) == id then
+				found = true
+				local bindType = ns.Clean((select(14, C_Item.GetItemInfo(id))))
+				if not ns.Clean(info.isBound) and bindType ~= 0 then
+					return false
+				end
+			end
+		end
+	end
+	return found
+end
+
 -- True when every name in the code is on the lists above, or is a variable
 -- of the script's own, and anything it sells is checked to be grey.
 local function runsDirectly(code)
+	local item = equipTarget(code)
+	if item then
+		return alreadyBound(item)
+	end
 	local tokens = tokenize(code)
 	if not tokens then
 		return false
@@ -294,7 +336,20 @@ end
 local offers, order, count = {}, {}, 0
 local frame
 
-local function warningFor(code)
+-- Returns what to say about a script, and whether it is a warning. Quest and
+-- item names come from the game, not from Claude.
+local function noteFor(code)
+	local item, quest = equipTarget(code), abandonTarget(code)
+	if item then
+		local name = ns.Plain(ns.Clean((C_Item.GetItemInfo(item))) or "item " .. item)
+		if alreadyBound(item) then
+			return "Equips " .. name .. ".", false
+		end
+		return "Equips " .. name .. ". It may bind to you, and then it cannot be sold to other players.", true
+	elseif quest then
+		local name = C_QuestLog.GetTitleForQuestID and ns.Clean(C_QuestLog.GetTitleForQuestID(quest))
+		return "Abandons the quest " .. ns.Plain(name or "number " .. quest) .. ". Its progress is lost.", true
+	end
 	local found = {}
 	for _, name in ipairs(RISKY) do
 		if code:find(name, 1, true) then
@@ -302,10 +357,10 @@ local function warningFor(code)
 		end
 	end
 	if runsDirectly(code) then
-		return ""
+		return "", false
 	end
 	return #found > 0 and ("Read carefully, this uses: " .. table.concat(found, ", "))
-		or "Read it first: this is not on the list of everyday scripts."
+		or "Read it first: this is not on the list of everyday scripts.", true
 end
 
 local function createButton(parent, label, onClick)
@@ -350,7 +405,6 @@ local function createRow(f, n)
 	row.warning = f:CreateFontString(nil, "ARTWORK", "GameFontNormal")
 	row.warning:SetWidth(390)
 	row.warning:SetJustifyH("LEFT")
-	row.warning:SetTextColor(1, 0.3, 0.3)
 	row.run = createButton(f, "Run", function()
 		local offer = f.offer
 		local code = offer and offer.codes[n]
@@ -393,7 +447,9 @@ function ns.ReviewScript(id)
 		row.run:ClearAllPoints()
 		if code then
 			row.code:SetText(ns.Plain(code)) -- "|" codes could hide or recolour text
-			row.warning:SetText(warningFor(code))
+			local note, warn = noteFor(code)
+			row.warning:SetText(note)
+			row.warning:SetTextColor(warn and 1 or 0.7, warn and 0.3 or 0.7, warn and 0.3 or 0.7)
 			row.run:SetText(offer.done[n] and "Done" or "Run")
 			if offer.done[n] then
 				row.run:Disable()

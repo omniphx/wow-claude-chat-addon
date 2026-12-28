@@ -214,6 +214,47 @@ local SLOTS = {
 	"finger1", "finger2", "trinket1", "trinket2", "back", "mainHand", "offHand", "ranged", "tabard",
 }
 
+-- What an item gives, as in "+5 Stamina", or nil.
+local function itemStats(link)
+	if not (C_Item.GetItemStats and link) then
+		return nil
+	end
+	local ok, stats = pcall(C_Item.GetItemStats, link)
+	if not ok or type(stats) ~= "table" then
+		return nil
+	end
+	local out = {}
+	for key, value in pairs(stats) do
+		key, value = S(key), S(value)
+		if type(value) == "number" and value ~= 0 then
+			out[#out + 1] = string.format("%+g %s", round(value, 1), _G[key] or key)
+		end
+	end
+	table.sort(out)
+	return #out > 0 and table.concat(out, ", ") or nil
+end
+
+-- Gear in the bags, with what is needed to compare it with what is worn and
+-- to equip it by id. Nil for anything that cannot be worn.
+local function bagGear(info)
+	local link, id = S(info.hyperlink), S(info.itemID)
+	if not (link and id) then
+		return nil
+	end
+	local name, _, quality, itemLevel, minLevel, _, subType, _, equipLoc, _, _, _, _, bindType = C_Item.GetItemInfo(link)
+	equipLoc = S(equipLoc)
+	if type(equipLoc) ~= "string" or equipLoc == "" or equipLoc == "INVTYPE_NON_EQUIP_IGNORE"
+		or equipLoc == "INVTYPE_BAG" or equipLoc == "INVTYPE_AMMO" or equipLoc == "INVTYPE_QUIVER" then
+		return nil
+	end
+	return {
+		id = id, name = S(name), slot = _G[equipLoc] or equipLoc, type = S(subType),
+		quality = QUALITY[S(quality) or -1], ilvl = S(itemLevel), requiresLevel = S(minLevel),
+		stats = itemStats(link),
+		bindsWhenEquipped = S(bindType) == 2 and not S(info.isBound) or nil,
+	}
+end
+
 function sections.equipment()
 	local e = {}
 	local worn, broken = 0, 0
@@ -244,6 +285,7 @@ function sections.equipment()
 					end
 				end
 			end
+			detail[#detail + 1] = itemStats(link)
 			if #detail > 0 then
 				text = text .. " (" .. table.concat(detail, ", ") .. ")"
 			end
@@ -260,6 +302,7 @@ function sections.bags()
 	local b = {}
 	local free, total = 0, 0
 	local counts, order = {}, {}
+	local gear = Array()
 	for bag = 0, NUM_BAG_SLOTS or 4 do
 		local slots = S(C_Container.GetContainerNumSlots(bag)) or 0
 		total = total + slots
@@ -274,6 +317,9 @@ function sections.bags()
 						order[#order + 1] = name
 					end
 					counts[name] = counts[name] + (S(info.stackCount) or 1)
+				end
+				if #gear < 40 then
+					gear[#gear + 1] = bagGear(info)
 				end
 			end
 		end
@@ -290,6 +336,9 @@ function sections.bags()
 		items[#items + 1] = counts[name] > 1 and (name .. " x" .. counts[name]) or name
 	end
 	b.items = items
+	if #gear > 0 then
+		b.gear = gear
+	end
 	return b
 end
 
@@ -306,7 +355,7 @@ function sections.quests()
 			if info.isHeader then
 				zone = S(info.title)
 			elseif not info.isHidden then
-				local q = { title = S(info.title), level = S(info.level), zone = zone }
+				local q = { id = S(info.questID), title = S(info.title), level = S(info.level), zone = zone }
 				if S(C_QuestLog.IsComplete(info.questID)) then
 					q.readyToTurnIn = true
 				end
