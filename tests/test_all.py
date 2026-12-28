@@ -664,6 +664,12 @@ def test_replies_are_tidied_for_chat():
     assert brain.chat_text("## Route\n**Go** to `Ironforge`.\n* first\n* second\n\n\n\n[map](https://x.test/m)") == \
         "Route\nGo to Ironforge.\n- first\n- second\n\nmap (https://x.test/m)"
     assert brain.chat_text("2 * 3 = 6 and a_b_c stay") == "2 * 3 = 6 and a_b_c stay"
+    # A closing list of sources is dropped; the answer and anything that is not such a list stay.
+    assert brain.chat_text("It drops in Uldaman.\n\nSources:\n- [Wowhead](https://x.test/a)\n- https://x.test/b\n") == \
+        "It drops in Uldaman."
+    assert brain.chat_text("Yes.\n\n**Sources:**\n* [a](https://x.test/a)") == "Yes."
+    assert brain.chat_text("Sources: the vendor in Booty Bay sells it.") == "Sources: the vendor in Booty Bay sells it."
+    assert brain.chat_text("Two sources:\n- the vendor\n- the auction house") == "Two sources:\n- the vendor\n- the auction house"
 
 
 def test_stale_requests_are_not_answered():
@@ -673,8 +679,9 @@ def test_stale_requests_are_not_answered():
     world.close()
 
 
-def log_lines(world) -> list[str]:
-    return (world.wow / "Logs" / "General.log").read_text().splitlines()
+def log_lines(world, filler: bool = False) -> list[str]:
+    lines = (world.wow / "Logs" / "General.log").read_text().splitlines()
+    return [line for line in lines if filler or " pad " not in line]
 
 
 def test_game_state_is_shared_through_the_game_log():
@@ -692,11 +699,20 @@ def test_game_state_is_shared_through_the_game_log():
     game.slash("status")
     assert "Sharing game info with Claude apps on this computer: on, refreshed every 10s" in game.chat()[-1]
 
-    # While nothing changes, a pass writes a single line.
+    # The game holds log lines back until 48 KB have gathered, so what was written is followed by
+    # enough filler to push it into the file.
+    everything = log_lines(world, filler=True)
+    last_beat = max(i for i, line in enumerate(everything) if " beat " in line)
+    assert sum(len(line) + 1 for line in everything[last_beat + 1:]) > 49152
+
+    # While nothing changes, passes write nothing; once a minute a line says the game is still there.
     before = len(log_lines(world))
     game.advance(40)
+    assert len(log_lines(world)) == before
+    assert state.freshness(game.g.time())["state"] == "live"
+    game.advance(30)
     added = log_lines(world)[before:]
-    assert len(added) == 4 and all(" beat " in line for line in added)
+    assert len(added) == 1 and " beat " in added[0]
 
     # A change arrives with the next pass, and only its section is written.
     before = len(log_lines(world))

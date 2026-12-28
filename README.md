@@ -86,7 +86,9 @@ Several offers in one reply share a box with a **Run** button each.
 Sending: the addon writes the message, encoded, into the game's own log
 (`Logs/General.log`, through `C_Log.LogMessage`), which the bridge follows.
 Nothing shows on screen. The log is a plain local file that the game starts
-afresh each launch.
+afresh each launch. The game holds log lines in memory until 48 KB have
+gathered, so the addon follows each message with about 50 KB of filler lines
+to push it into the file at once.
 
 Where the game has no such log, the addon instead draws the message as a small
 grid of grey squares in the top-left corner for a moment and takes a
@@ -142,8 +144,11 @@ reads them from there. Claude gets three read-only tools:
 
 Every answer says how current it is: live, or from when the character logged
 out or the game was closed. The log is a file on your own computer that the
-game starts afresh at each launch; sharing adds a few hundred kilobytes to it
-per hour of play. `/claude share off` stops it. Before sharing has started in a
+game starts afresh at each launch. Because of the filler described under
+"How messages travel", each report costs about 50 KB of log: up to 18 MB per
+hour while things keep changing (moving, fighting), about 3 MB per hour while
+standing still. `/claude share 30` reports less often and `/claude share off`
+stops it. Before sharing has started in a
 session, the server falls back to the snapshot that went with your last
 `/claude` message.
 

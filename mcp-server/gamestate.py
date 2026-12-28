@@ -99,6 +99,7 @@ class GameState:
         self.sections: dict[str, Section] = {}
         self.beat_at: float | None = None  # when the addon last said everything was current
         self.every: float | None = None  # seconds between the addon's passes
+        self.quiet: float | None = None  # longest the addon stays silent while nothing changes
         self.ended: tuple[float, str] | None = None  # when and why sharing stopped
         self.message_at: float | None = None  # the newest chat message whose snapshot was used
         self.partial: dict[tuple, dict] = {}
@@ -174,6 +175,7 @@ class GameState:
         elif kind == "beat":
             self.beat_at = at
             self.every = float(fields[3]) if len(fields) > 3 else None
+            self.quiet = float(fields[4]) if len(fields) > 4 else None
 
     def assemble(self, key: tuple, number: int, total: int, checksum: int, chunk: str):
         """Collect one part; returns the decoded JSON value once all parts are in."""
@@ -240,9 +242,9 @@ class GameState:
             else:
                 result.update(state="logged_out", note=f"The character logged out, or the interface was reloaded, {when}. "
                               "The data is from then.")
-        elif age <= 2.5 * (self.every or 10) + 5:
-            result.update(state="live", note=f"Live: the game reported {ago(age)} and refreshes about every "
-                          f"{int(self.every or 10)} seconds.")
+        elif age <= (self.quiet or 0) + 2 * (self.every or 10) + 5:
+            result.update(state="live", note=f"Live: the game last reported {ago(age)}. It checks about every "
+                          f"{int(self.every or 10)} seconds and reports when something has changed.")
         else:
             result.update(state="stale", note=f"The game last reported {ago(age)}. It may be closed, on a loading screen "
                           "or at character select. The data is from then.")

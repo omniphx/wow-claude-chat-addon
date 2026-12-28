@@ -297,6 +297,27 @@ local function canLog()
 	return type(C_Log) == "table" and type(C_Log.LogMessage) == "function"
 end
 
+-- The game does not write a log line to the file when it is logged. It
+-- keeps lines in memory and writes them out once 48 KB have gathered
+-- (seen on WoW Forever 1.60.1: a log that stayed empty for minutes, then
+-- appeared at 49,180 bytes). Whatever must reach the file now is therefore
+-- followed by enough filler lines to push it out.
+local LOG_BUFFER = 49152
+local PAD_LINE = LOG_TAG .. " pad " .. string.rep("=", 480)
+local PAD_LINES = math.ceil((LOG_BUFFER + 4096) / #PAD_LINE)
+
+local function flushLog()
+	if not canLog() then
+		return false
+	end
+	for _ = 1, PAD_LINES do
+		if not pcall(C_Log.LogMessage, PAD_LINE) then
+			return false
+		end
+	end
+	return true
+end
+
 local function logRequest(id, payload)
 	if not canLog() then
 		return false
@@ -310,7 +331,7 @@ local function logRequest(id, payload)
 			return false
 		end
 	end
-	return true
+	return flushLog()
 end
 
 -- Written once per UI load. If it reaches the bridge straight away, the
@@ -318,6 +339,7 @@ end
 local function logHello()
 	if canLog() then
 		pcall(C_Log.LogMessage, string.format("%s hello %d", LOG_TAG, ns.Now()))
+		flushLog()
 	end
 end
 
@@ -638,12 +660,19 @@ end
 --   snap <session> <time> <section> <n> <of> <adler32 of the text> <base64>
 --        one section's JSON text, split over lines
 --   gone <session> <time> <section>    a section that no longer applies
---   beat <session> <time> <seconds>    every section is current as of now;
---                                      the next pass comes in <seconds>
+--   beat <session> <time> <seconds> <quiet>
+--                                      every section is current as of now;
+--                                      passes come every <seconds>, and at
+--                                      most <quiet> seconds go by without
+--                                      a line when nothing changes
 --   bye  <session> <time> <reason>     logout (or /reload), or off
+--   pad  ...                           filler, see flushLog
 -- A session is one UI load. A section is written again only when it changes.
+-- Getting lines into the file costs about 50 KB of filler each time, so a
+-- pass that finds nothing changed writes nothing, up to QUIET seconds.
 
 local FULL_EVERY = 30 -- seconds between looks at the slower sections
+local QUIET = 60 -- longest silence while nothing changes
 local DEFAULT_EVERY, MIN_EVERY, MAX_EVERY = 10, 2, 300
 
 -- Sections that change from moment to moment are read on every pass. The
@@ -661,6 +690,7 @@ local session -- one per UI load
 local written = {} -- section -> checksum of the text last written
 local changed = true -- something outside the volatile sections may have changed
 local lastFull
+local lastBeat -- GetTime() of the last beat written
 local sharing = false -- whether the last pass reached the log
 
 local function shareEvery()
@@ -698,8 +728,8 @@ local function sharePass()
 		changed, lastFull = false, now
 	end
 
-	sharing = false
 	local text, hashes, errors = ns.Snapshot(names)
+	local wrote = false
 	for _, name in ipairs(names) do
 		local hash = hashes[name]
 		if hash ~= written[name] and not errors[name] then
@@ -710,12 +740,18 @@ local function sharePass()
 				ok = shareLine("gone", name)
 			end
 			if not ok then
+				sharing = false
 				return
 			end
 			written[name] = hash
+			wrote = true
 		end
 	end
-	sharing = shareLine("beat", tostring(shareEvery()))
+	local every = shareEvery()
+	if wrote or not lastBeat or now - lastBeat >= math.max(QUIET, every) - 0.5 then
+		lastBeat = now
+		sharing = shareLine("beat", string.format("%d %d", every, math.max(QUIET, every))) and flushLog()
+	end
 end
 
 local function shareTick()
@@ -730,6 +766,7 @@ function ns.SetShare(arg)
 	if arg == "off" then
 		if cfg.share ~= false and session then
 			shareLine("bye", "off")
+			flushLog()
 		end
 		cfg.share = false
 		sharing = false
@@ -740,6 +777,7 @@ function ns.SetShare(arg)
 		if cfg.share == false then
 			written, changed = {}, true -- start again from a full snapshot
 		end
+		lastBeat = nil
 		cfg.share = true
 		pcall(sharePass)
 	else
@@ -770,6 +808,7 @@ sharer:SetScript("OnEvent", function(_, event)
 	if event == "PLAYER_LOGOUT" then
 		if session and DB and DB.config.share ~= false then
 			shareLine("bye", "logout")
+			flushLog()
 		end
 		return
 	end

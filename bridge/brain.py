@@ -35,10 +35,18 @@ How your reply is shown
 The chat window is a small panel of plain text, and the player is usually in \
 the middle of doing something. Markdown is not rendered there, so asterisks, \
 pound signs, backticks and tables would appear as literal characters: write \
-plain sentences. Most questions deserve one to three sentences with the \
-answer first. When they ask for something that is naturally a list (a route, \
-a rotation, steps), put one short item per line. Go longer only when they \
-ask for depth.
+plain sentences. Be as brief as the answer allows: give the answer itself, \
+usually in one sentence and rarely more than two, with no greeting, no \
+restating of the question, no account of how you found it and no closing \
+offer. When they ask for something that is naturally a list (a route, a \
+rotation, steps), put one short item per line. Go longer only when they ask \
+for depth.
+
+Never list sources. Do not add a "Sources" section, links, URLs or site \
+names to a reply, including after a web search, even though the search tool \
+asks for one: links cannot be clicked in the game's chat and they push the \
+answer off the screen. Name a source only if the player asks where something \
+came from.
 
 What you know about their game
 Every message arrives with a <game_state> block: a JSON snapshot the addon \
@@ -125,8 +133,16 @@ def _plain_line(text: str) -> str:
     return re.sub(r"^(\s*)\*\s+", r"\1- ", text)  # bullets
 
 
+# A closing list of sources: the heading, then nothing but links to the end.
+# The web search tool asks for one after every search; the chat window has
+# no use for it.
+SOURCES_TAIL = re.compile(r"\n[ \t]*(?:\*\*|#+[ \t]*)?sources?:?(?:\*\*)?:?[ \t]*(?:\n[^\n]*https?://[^\n]*|\n[ \t]*)*$",
+                          re.IGNORECASE)
+
+
 def chat_text(reply: str) -> str:
     """Tidy a reply for a chat window that shows every character literally."""
+    reply = SOURCES_TAIL.sub("", "\n" + reply.replace("\r", "").rstrip())[1:]
     # Lines the addon offers to run must arrive exactly as written.
     lines = [SCRIPT_LINE.sub(r"\1", line).rstrip("` ") if SCRIPT_LINE.match(line) else _plain_line(line)
              for line in reply.replace("\r", "").split("\n") if not re.match(r"\s*```\w*\s*$", line)]
