@@ -7,8 +7,8 @@ quest log, skills, talents, spells, reputation, group, target), so Claude can
 answer questions like "which of these quests should I do first?" directly.
 
 Built for WoW Forever (interface 16001). Claude can only talk; it cannot press
-keys or act in the game. If you ask it for a script, you can review the code and
-run it with a click.
+keys or act in the game. If you ask it for a script, you can run it
+with a click.
 
 ## Parts
 
@@ -48,7 +48,7 @@ run it with a click.
 | `/claude` | Start talking to Claude. Enter keeps opening the Claude line until you use another channel (`/s`, `/p`, a whisper reply). |
 | `/claude <message>` | Send one message without changing channel. |
 | `/claude window` | Give Claude its own chat window. It starts as a tab next to General; drag the tab to undock it, like any chat window. While its tab is selected, Enter talks to Claude. `/claude window off` (or closing the window) puts Claude back in the main chat. Right-clicking a `[Claude]` tag in chat offers the same as **Move to New Window**, as the game does for `[Party]`; left-clicking the tag opens the Claude line. |
-| `/claude run` | Review the last script Claude sent. Same as clicking **[Review script]** under a reply: it shows the exact code, and runs it only if you click **Run**. |
+| `/claude run` | Review the last script Claude sent. Scripts also get a link under the reply: **[Run]** runs one that only reads and prints game information, and **[Review script]** shows the exact code of any other, with a **Run** button. |
 | `/claude off` | Leave Claude mode. |
 | `/claude reset` | Make Claude forget the conversation. |
 | `/claude context` | Show what game information is being sent. |
