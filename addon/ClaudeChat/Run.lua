@@ -1,10 +1,11 @@
 local _, ns = ...
 
 -- Scripts in Claude's replies. A line that starts with /run or /script gets
--- a link under it. If the script only reads and prints game information, the
--- link is [Run] and runs it at once. Anything else gets [Review script],
--- which opens a box showing the exact code with a Run button. Nothing runs
--- without a click.
+-- a link under it. For everyday things (showing game information, selling
+-- grey items, posting an auction, setting a waypoint) the link is [Run] and runs it at once.
+-- Anything else gets [Review script], which opens a box showing the exact
+-- code with a Run button. Several scripts in one reply share one box, with a
+-- Run button each. Nothing runs without a click.
 --
 -- Replies can be influenced by text other people wrote (player names, web
 -- pages), so the box must show everything that would run. Code that could
@@ -12,7 +13,9 @@ local _, ns = ...
 -- is not offered.
 
 local MAX_CODE = 1000
-local MAX_SCRIPTS = 20
+local MAX_OFFERS = 20
+local MAX_ROWS = 8 -- scripts in one box
+local MAX_BOX = 1500 -- characters of code in one box
 local LINK = "addon:ClaudeChat:run:"
 
 -- Names the box points out. Only a prompt to read carefully: code can be
@@ -28,10 +31,11 @@ local RISKY = {
 -- Which scripts may skip the box
 ----------------------------------------------------------------------
 
--- A list of what is harmless, not of what is harmful: a name that is missing
--- here only costs the player one more click. Everything listed must do no
--- more than read or print. Never add a bare namespace such as C_Map, since
--- that would let a script reach everything in it.
+-- A list of what is allowed, not of what is harmful: a name that is missing
+-- here only costs the player one more click. Leave out anything that
+-- destroys items, buys, trades, mails, or speaks to other players. Never add
+-- a bare namespace such as C_Map, since that would let a script reach
+-- everything in it.
 local function set(names)
 	local t = {}
 	for name in names:gmatch("%S+") do
@@ -59,9 +63,30 @@ local SAFE = set([[
 	C_Container.GetContainerItemInfo C_Container.GetContainerItemLink C_Item.GetItemInfo
 	C_Item.GetItemCount C_UnitAuras.GetBuffDataByIndex C_UnitAuras.GetDebuffDataByIndex
 	C_AddOns.GetNumAddOns C_AddOns.GetAddOnInfo C_AddOns.IsAddOnLoaded
+	GetItemInfo GetContainerNumSlots GetContainerItemInfo GetContainerItemLink
+
+	C_Container.UseContainerItem UseContainerItem C_MerchantFrame.SellAllJunkItems
+	C_AuctionHouse.PostItem C_AuctionHouse.PostCommodity C_AuctionHouse.CalculateItemDeposit
+	C_AuctionHouse.CalculateCommodityDeposit PostAuction ClickAuctionSellItemButton
+	C_Container.PickupContainerItem PickupContainerItem ClearCursor
+	C_Container.SortBags SetRaidTarget C_QuestLog.AddQuestWatch C_QuestLog.RemoveQuestWatch
+	UiMapPoint.CreateFromCoordinates C_Map.SetUserWaypoint C_Map.ClearUserWaypoint
+	C_Map.CanSetUserWaypointOnMap C_SuperTrack.SetSuperTrackedUserWaypoint
 ]])
 
-local SAFE_METHODS = set("GetXY format lower upper sub len find match")
+local SAFE_METHODS = set("GetXY format lower upper sub len find match IsShown CreateFromBagAndSlot AddWaypoint")
+
+-- The game's own tables, allowed only as the left side of a method call.
+local SAFE_OBJECTS = set("ItemLocation MerchantFrame AuctionHouseFrame AuctionFrame TomTom")
+
+-- Using a bag item at a merchant sells it, whatever it is. Such a script
+-- skips the box only if it checks for grey quality. This catches a careless
+-- script, not a devious one; the merchant's buyback tab is the way back.
+local SELLS = set("C_Container.UseContainerItem UseContainerItem")
+
+-- The game posts one auction per click, so a script that tries more goes to
+-- the box.
+local POSTS = set("C_AuctionHouse.PostItem C_AuctionHouse.PostCommodity PostAuction")
 
 -- Splits code into tokens: names (with their dots, as in C_Map.GetMapInfo),
 -- numbers, strings and single symbols. Returns nil for anything it does not
@@ -120,8 +145,8 @@ local function tokenize(code)
 end
 
 -- True when every name in the code is on the lists above, or is a variable
--- of the script's own.
-local function onlyReads(code)
+-- of the script's own, and anything it sells is checked to be grey.
+local function runsDirectly(code)
 	local tokens = tokenize(code)
 	if not tokens then
 		return false
@@ -172,18 +197,47 @@ local function onlyReads(code)
 		end
 	end
 
+	local sells, checksGrey, posts, loops, functions = false, false, 0, false, false
 	for i = 1, #tokens do
+		if tokens[i].kind == "name" then
+			posts = posts + (POSTS[text(i)] and 1 or 0)
+			loops = loops or text(i) == "for"
+			functions = functions or text(i) == "function"
+		end
+	end
+	if posts > 1 or posts == 1 and (loops or functions) then
+		return false
+	end
+	local brackets = {} -- the brackets open at this point
+	for i = 1, #tokens do
+		if tokens[i].kind == "symbol" then
+			if text(i) == "(" or text(i) == "{" or text(i) == "[" then
+				brackets[#brackets + 1] = text(i)
+			elseif text(i) == ")" or text(i) == "}" or text(i) == "]" then
+				brackets[#brackets] = nil
+			end
+		end
+		sells = sells or tokens[i].kind == "name" and SELLS[text(i)]
+		checksGrey = checksGrey or tokens[i].kind == "name" and text(i):find("%.quality$")
+			and text(i + 1) == "==" and text(i + 2) == "0"
 		if tokens[i].kind == "name" and not KEYWORDS[text(i)] then
 			local name, before, after = text(i), text(i - 1), text(i + 1)
 			if before == ":" then
 				if not SAFE_METHODS[name] then
 					return false
 				end
+			elseif after == "=" and (before == "{" or before == ",") and brackets[#brackets] == "{"
+				and not functions and not name:find(".", 1, true) then
+				-- A key in a table, as in { title = "Here" }; not a variable.
 			elseif before == "." then
 				return false -- a field of something other than a plain name
 			elseif SAFE[name] then
 				if after == "=" or after == "," and before ~= "(" and before ~= "," then
 					return false -- may be replacing the game's own function
+				end
+			elseif SAFE_OBJECTS[name] then
+				if after ~= ":" then
+					return false
 				end
 			elseif not own[name:match("^[^.]+")] then
 				return false
@@ -192,19 +246,181 @@ local function onlyReads(code)
 	end
 	-- Assigning to several names at once could still hide a listed one.
 	for i = 1, #tokens - 1 do
-		if text(i) == "," and SAFE[text(i + 1)] and text(i + 2) == "=" then
+		if text(i) == "," and tokens[i + 1].kind == "name" and SAFE[text(i + 1)] and text(i + 2) == "=" then
 			return false
 		end
 	end
-	return true
+	return not sells or checksGrey and true or false
 end
 
 ----------------------------------------------------------------------
--- Offering, reviewing and running
+-- Running
 ----------------------------------------------------------------------
 
-local scripts, order, count = {}, {}, 0
+-- Returns true if the script ran to the end.
+local function run(code)
+	-- /run asks for consent the first time it is used. Leave that to the game.
+	if AreDangerousScriptsAllowed and not AreDangerousScriptsAllowed() then
+		ns.Note("The game has scripts turned off. Type /run print(1) once, accept its warning, then try again.")
+		return false
+	end
+	if not loadstring then
+		if RunScript then
+			RunScript(code)
+			return true
+		end
+		ns.Note("This game client does not let addons run scripts.")
+		return false
+	end
+	local chunk, err = loadstring(code, "ClaudeChat script")
+	if not chunk then
+		ns.Note("That script has a mistake in it: " .. ns.Plain(err))
+		return false
+	end
+	local ok, problem = pcall(chunk)
+	if ok then
+		ns.Note("Script ran.")
+	else
+		ns.Note("The script stopped with an error: " .. ns.Plain(problem))
+	end
+	return ok
+end
+
+----------------------------------------------------------------------
+-- The box: every script of an offer, each with its own Run button
+----------------------------------------------------------------------
+
+-- Offers by id: { codes = { ... }, done = { [n] = true } }
+local offers, order, count = {}, {}, 0
 local frame
+
+local function warningFor(code)
+	local found = {}
+	for _, name in ipairs(RISKY) do
+		if code:find(name, 1, true) then
+			found[#found + 1] = name
+		end
+	end
+	if runsDirectly(code) then
+		return ""
+	end
+	return #found > 0 and ("Read carefully, this uses: " .. table.concat(found, ", "))
+		or "Read it first: this is not on the list of everyday scripts."
+end
+
+local function createButton(parent, label, onClick)
+	local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+	b:SetSize(90, 24)
+	b:SetText(label)
+	b:SetScript("OnClick", onClick)
+	return b
+end
+
+local function createFrame()
+	local f = CreateFrame("Frame", "ClaudeChatRunFrame", UIParent)
+	f:SetFrameStrata("DIALOG")
+	f:SetPoint("CENTER")
+	f:EnableMouse(true)
+	f:Hide()
+	local fill = f:CreateTexture(nil, "BACKGROUND")
+	fill:SetAllPoints()
+	fill:SetColorTexture(0.05, 0.04, 0.04, 0.97)
+
+	f.title = f:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+	f.title:SetPoint("TOP", 0, -12)
+	f.rows = {}
+	f.close = createButton(f, "Cancel", function()
+		f:Hide()
+	end)
+	f.close:SetPoint("BOTTOMRIGHT", -16, 12)
+	-- Escape closes it.
+	if UISpecialFrames then
+		table.insert(UISpecialFrames, "ClaudeChatRunFrame")
+	end
+	return f
+end
+
+local function createRow(f, n)
+	local row = {}
+	row.code = f:CreateFontString(nil, "ARTWORK", "ChatFontNormal")
+	row.code:SetWidth(390)
+	row.code:SetJustifyH("LEFT")
+	row.code:SetWordWrap(true)
+	row.code:SetNonSpaceWrap(true)
+	row.warning = f:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+	row.warning:SetWidth(390)
+	row.warning:SetJustifyH("LEFT")
+	row.warning:SetTextColor(1, 0.3, 0.3)
+	row.run = createButton(f, "Run", function()
+		local offer = f.offer
+		local code = offer and offer.codes[n]
+		if not code or offer.done[n] then
+			return
+		end
+		if #offer.codes == 1 then
+			f.offer = nil
+			f:Hide()
+			run(code)
+		elseif run(code) then
+			-- Once each, so a second click cannot post an item twice.
+			offer.done[n] = true
+			row.run:SetText("Done")
+			row.run:Disable()
+		end
+	end)
+	f.rows[n] = row
+	return row
+end
+
+-- Opens the box for one offer, or for the newest when no id is given.
+function ns.ReviewScript(id)
+	local offer = offers[id or order[#order]]
+	if not offer then
+		ns.Note(id and "That script is no longer available. Ask Claude for it again." or "Claude has not sent a script yet.")
+		return
+	end
+	frame = frame or createFrame()
+	frame.offer = offer
+	local many = #offer.codes > 1
+	frame.title:SetText(many and "Scripts from Claude: run them one at a time" or "Run this script from Claude?")
+	frame.close:SetText(many and "Close" or "Cancel")
+
+	local y = 36
+	for n = 1, math.max(#offer.codes, #frame.rows) do
+		local row, code = frame.rows[n] or createRow(frame, n), offer.codes[n]
+		row.code:ClearAllPoints()
+		row.warning:ClearAllPoints()
+		row.run:ClearAllPoints()
+		if code then
+			row.code:SetText(ns.Plain(code)) -- "|" codes could hide or recolour text
+			row.warning:SetText(warningFor(code))
+			row.run:SetText(offer.done[n] and "Done" or "Run")
+			if offer.done[n] then
+				row.run:Disable()
+			else
+				row.run:Enable()
+			end
+			row.code:SetPoint("TOPLEFT", 16, -y)
+			row.run:SetPoint("TOPRIGHT", -16, -y)
+			local height = row.code:GetStringHeight()
+			row.warning:SetPoint("TOPLEFT", 16, -(y + height + 4))
+			y = y + math.max(24, height + 4 + row.warning:GetStringHeight()) + 12
+			row.code:Show()
+			row.warning:Show()
+			row.run:Show()
+		else
+			row.code:Hide()
+			row.warning:Hide()
+			row.run:Hide()
+		end
+	end
+	frame:SetSize(520, y + 40)
+	frame:Show()
+end
+
+----------------------------------------------------------------------
+-- Links under a reply
+----------------------------------------------------------------------
 
 local function linksWork()
 	return type(LinkUtil) == "table" and LinkUtil.IsLinkHandlerRegistered and EventRegistry
@@ -228,141 +444,55 @@ local function parse(line)
 	return code
 end
 
+local function offer(codes)
+	count = count + 1
+	-- The time keeps links from before a /reload from pointing at a newer
+	-- script.
+	local id = string.format("%x-%d", ns.Now(), count)
+	offers[id] = { codes = codes, done = {} }
+	order[#order + 1] = id
+	if #order > MAX_OFFERS then
+		offers[table.remove(order, 1)] = nil
+	end
+	if not linksWork() then
+		ns.Note("Type /claude run to review that.")
+		return
+	end
+	local label = #codes > 1 and ("Review " .. #codes .. " scripts")
+		or runsDirectly(codes[1]) and "Run" or "Review script"
+	ns.Print("   " .. ns.COLOR .. "|H" .. LINK .. id .. "|h[" .. label .. "]|h|r", nil, nil, nil, true)
+end
+
 function ns.OfferScripts(text)
+	local codes, size = {}, 0
 	for line in (tostring(text) .. "\n"):gmatch("(.-)\r?\n") do
 		local code, problem = parse(line)
 		if code then
-			count = count + 1
-			-- The time keeps links from before a /reload from pointing at
-			-- a newer script.
-			local id = string.format("%x-%d", ns.Now(), count)
-			scripts[id] = code
-			order[#order + 1] = id
-			if #order > MAX_SCRIPTS then
-				scripts[table.remove(order, 1)] = nil
+			-- A long set is split over several boxes, so that each one fits
+			-- on the screen.
+			if #codes > 0 and (#codes == MAX_ROWS or size + #code > MAX_BOX) then
+				offer(codes)
+				codes, size = {}, 0
 			end
-			if linksWork() then
-				ns.Print("   " .. ns.COLOR .. "|H" .. LINK .. id .. "|h"
-					.. (onlyReads(code) and "[Run]" or "[Review script]") .. "|h|r", nil, nil, nil, true)
-			else
-				ns.Note("Type /claude run to review that script.")
-			end
+			codes[#codes + 1] = code
+			size = size + #code
 		elseif problem then
-			ns.Note("No Run button for that script: " .. problem .. ".")
+			ns.Note("No link for one script: " .. problem .. ".")
 		end
 	end
-end
-
-local function run(code)
-	-- /run asks for consent the first time it is used. Leave that to the game.
-	if AreDangerousScriptsAllowed and not AreDangerousScriptsAllowed() then
-		ns.Note("The game has scripts turned off. Type /run print(1) once, accept its warning, then try again.")
-		return
+	if #codes > 0 then
+		offer(codes)
 	end
-	if not loadstring then
-		if RunScript then
-			RunScript(code)
-		else
-			ns.Note("This game client does not let addons run scripts.")
-		end
-		return
-	end
-	local chunk, err = loadstring(code, "ClaudeChat script")
-	if not chunk then
-		ns.Note("That script has a mistake in it: " .. ns.Plain(err))
-		return
-	end
-	local ok, problem = pcall(chunk)
-	if ok then
-		ns.Note("Script ran.")
-	else
-		ns.Note("The script stopped with an error: " .. ns.Plain(problem))
-	end
-end
-
-local function createFrame()
-	local f = CreateFrame("Frame", "ClaudeChatRunFrame", UIParent)
-	f:SetFrameStrata("DIALOG")
-	f:SetPoint("CENTER")
-	f:EnableMouse(true)
-	f:Hide()
-	local fill = f:CreateTexture(nil, "BACKGROUND")
-	fill:SetAllPoints()
-	fill:SetColorTexture(0.05, 0.04, 0.04, 0.97)
-
-	local title = f:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-	title:SetPoint("TOP", 0, -12)
-	title:SetText("Run this script from Claude?")
-
-	f.code = f:CreateFontString(nil, "ARTWORK", "ChatFontNormal")
-	f.code:SetPoint("TOPLEFT", 16, -36)
-	f.code:SetWidth(488)
-	f.code:SetJustifyH("LEFT")
-	f.code:SetWordWrap(true)
-	f.code:SetNonSpaceWrap(true)
-
-	f.warning = f:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-	f.warning:SetPoint("BOTTOMLEFT", 16, 46)
-	f.warning:SetWidth(488)
-	f.warning:SetJustifyH("LEFT")
-	f.warning:SetTextColor(1, 0.3, 0.3)
-
-	local function button(label, point, x, onClick)
-		local b = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-		b:SetSize(110, 24)
-		b:SetPoint(point, x, 12)
-		b:SetText(label)
-		b:SetScript("OnClick", onClick)
-		return b
-	end
-	f.run = button("Run", "BOTTOMLEFT", 16, function()
-		local code = f.script
-		f.script = nil
-		f:Hide()
-		if code then
-			run(code)
-		end
-	end)
-	f.cancel = button("Cancel", "BOTTOMRIGHT", -16, function()
-		f.script = nil
-		f:Hide()
-	end)
-	-- Escape closes it.
-	if UISpecialFrames then
-		table.insert(UISpecialFrames, "ClaudeChatRunFrame")
-	end
-	return f
-end
-
--- Opens the box for one script, or for the newest when no id is given.
-function ns.ReviewScript(id)
-	local code = scripts[id or order[#order]]
-	if not code then
-		ns.Note(id and "That script is no longer available. Ask Claude for it again." or "Claude has not sent a script yet.")
-		return
-	end
-	frame = frame or createFrame()
-	local found = {}
-	for _, name in ipairs(RISKY) do
-		if code:find(name, 1, true) then
-			found[#found + 1] = name
-		end
-	end
-	frame.script = code
-	frame.code:SetText(ns.Plain(code)) -- "|" codes could hide or recolour text
-	frame.warning:SetText(#found > 0 and ("Read carefully, this uses: " .. table.concat(found, ", "))
-		or not onlyReads(code) and "Read it first: this may do more than show information." or "")
-	frame:SetSize(520, 36 + frame.code:GetStringHeight() + 12 + frame.warning:GetStringHeight() + 50)
-	frame:Show()
 end
 
 if EventRegistry and EventRegistry.RegisterCallback then
 	EventRegistry:RegisterCallback("SetItemRef", function(_, link)
 		if type(link) == "string" and link:sub(1, #LINK) == LINK then
 			local id = link:sub(#LINK + 1)
+			local codes = offers[id] and offers[id].codes
 			-- Checked again now, not remembered from when the link was made.
-			if scripts[id] and onlyReads(scripts[id]) then
-				run(scripts[id])
+			if codes and #codes == 1 and runsDirectly(codes[1]) then
+				run(codes[1])
 			else
 				ns.ReviewScript(id)
 			end

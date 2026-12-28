@@ -48,7 +48,7 @@ with a click.
 | `/claude` | Start talking to Claude. Enter keeps opening the Claude line until you use another channel (`/s`, `/p`, a whisper reply). |
 | `/claude <message>` | Send one message without changing channel. |
 | `/claude window` | Give Claude its own chat window. It starts as a tab next to General; drag the tab to undock it, like any chat window. While its tab is selected, Enter talks to Claude. `/claude window off` (or closing the window) puts Claude back in the main chat. Right-clicking a `[Claude]` tag in chat offers the same as **Move to New Window**, as the game does for `[Party]`; left-clicking the tag opens the Claude line. |
-| `/claude run` | Review the last script Claude sent. Scripts also get a link under the reply: **[Run]** runs one that only reads and prints game information, and **[Review script]** shows the exact code of any other, with a **Run** button. |
+| `/claude run` | Review the last script Claude sent. Scripts also get a link under the reply: **[Run]** runs everyday ones at once (showing game information, selling grey items, posting an auction, setting a waypoint), and **[Review script]** shows the exact code of any other, with a **Run** button. Several scripts in one reply, such as one per auction, share a box with a **Run** button each. |
 | `/claude off` | Leave Claude mode. |
 | `/claude reset` | Make Claude forget the conversation. |
 | `/claude context` | Show what game information is being sent. |
