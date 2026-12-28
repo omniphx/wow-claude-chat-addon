@@ -8,6 +8,7 @@ local _, ns = ...
 --
 -- Each action has:
 --   args     how many numbers it takes, fewest and most
+--   calls    the game functions it uses, to recognise a report of one blocked
 --   label    what it does, for the link and the box
 --   blocked  why it cannot be done right now, or nil
 --   ask      why the player should look at it first, or nil
@@ -100,6 +101,7 @@ end
 
 Actions.SellGreys = {
 	args = { 0, 0 },
+	calls = { "UseContainerItem" },
 	label = function()
 		return "Sell your grey items"
 	end,
@@ -176,9 +178,16 @@ local function describePost(id, count, price)
 end
 
 local posted -- the auction the game has not answered for yet
+local visit = 0 -- counts visits to the auction house; a price warning is good for one
+local ANSWER = 5 -- seconds to wait for that answer
+
+function ns.ForgetPost()
+	posted = nil
+end
 
 Actions.PostAuction = {
 	args = { 3, 3 },
+	calls = { "PostItem", "PostCommodity" }, -- and their Confirm forms
 	label = function(id, count, price)
 		return "Post " .. describePost(id, count, price)
 	end,
@@ -197,18 +206,24 @@ Actions.PostAuction = {
 			return "You have different versions of that item. Post it in the auction house window."
 		elseif item.count < count then
 			return "You only have " .. item.count .. " of " .. item.name .. "."
-		elseif C_AuctionHouse.IsThrottledMessageSystemReady and not C_AuctionHouse.IsThrottledMessageSystemReady() then
+		elseif C_AuctionHouse.IsThrottledMessageSystemReady and not C_AuctionHouse.IsThrottledMessageSystemReady()
+			or posted and GetTime() - posted.at < ANSWER then
 			return "The auction house is busy. Click again in a moment."
 		end
 	end,
 	ask = function(offer, n, id, _, price)
 		price = validPrice(price)
-		if offer.confirm[n] then
+		if offer.confirm[n] == visit then
 			return "The auction house warns about this price. Run posts it anyway."
 		end
 		local vendor = S((select(11, C_Item.GetItemInfo(id))))
 		if vendor and price < vendor then
 			return "A merchant pays more: " .. coins(vendor) .. " each."
+		end
+		-- "of the Bear" and "of the Eagle" are listed under one id.
+		local item = inBags(id, true)
+		if item and item.name ~= itemName(id) then
+			return "Prices differ between versions of this item, so the addon cannot check this one."
 		end
 		local cheapest = cheapestSeen(id)
 		if not cheapest then
@@ -224,7 +239,7 @@ Actions.PostAuction = {
 		price = validPrice(price)
 		local kind = Enum.ItemCommodityStatus and Enum.ItemCommodityStatus.Commodity
 		local commodity = kind ~= nil and C_AuctionHouse.GetItemCommodityStatus(place) == kind
-		if offer.confirm[n] then
+		if offer.confirm[n] == visit then
 			if commodity then
 				C_AuctionHouse.ConfirmPostCommodity(place, DURATION, count, price)
 			else
@@ -238,7 +253,7 @@ Actions.PostAuction = {
 				warns = C_AuctionHouse.PostItem(place, DURATION, count, nil, price)
 			end
 			if warns then
-				offer.confirm[n] = true
+				offer.confirm[n] = visit
 				-- The game's own question only works for its own sell form.
 				C_Timer.After(0, function()
 					if StaticPopup_Hide then
@@ -248,26 +263,31 @@ Actions.PostAuction = {
 				return "Not posted yet: the auction house warns about this price. Click again to decide."
 			end
 		end
-		posted = { offer = offer, n = n, text = text, at = GetTime() }
+		posted = { text = text, at = GetTime() }
 		return "Sent to the auction house: " .. text .. ".", true
 	end,
 }
 
 local results = CreateFrame("Frame")
-for _, event in ipairs({ "AUCTION_HOUSE_AUCTION_CREATED", "AUCTION_HOUSE_POST_ERROR", "AUCTION_HOUSE_SHOW_ERROR" }) do
+for _, event in ipairs({ "AUCTION_HOUSE_AUCTION_CREATED", "AUCTION_HOUSE_POST_ERROR", "AUCTION_HOUSE_SHOW_ERROR", "AUCTION_HOUSE_CLOSED" }) do
 	pcall(results.RegisterEvent, results, event)
 end
 results:SetScript("OnEvent", function(_, event)
+	if event == "AUCTION_HOUSE_CLOSED" then
+		visit = visit + 1
+	end
 	local post = posted
-	if not post or GetTime() - post.at > 10 then
+	posted = nil
+	if not post or GetTime() - post.at > ANSWER then
 		return
 	end
-	posted = nil
 	if event == "AUCTION_HOUSE_AUCTION_CREATED" then
 		ns.Note("Posted: " .. ns.Plain(post.text) .. ".")
-	else
-		post.offer.done[post.n] = nil
-		ns.Note("The auction house refused " .. ns.Plain(post.text) .. ". Check your Auctions tab before trying again.")
+	elseif event ~= "AUCTION_HOUSE_CLOSED" then
+		-- The error does not say what it was about, so do not offer to post
+		-- again: it may have worked.
+		ns.Note("The auction house reported a problem, so " .. ns.Plain(post.text)
+			.. " may not be posted. Check your Auctions tab, and ask Claude for a new link if it is missing.")
 	end
 end)
 
@@ -277,6 +297,7 @@ end)
 
 Actions.Equip = {
 	args = { 1, 1 },
+	calls = { "EquipItemByName" },
 	label = function(id)
 		local item = inBags(id)
 		return "Equip " .. (item and item.name or itemName(id))
@@ -319,6 +340,7 @@ end
 
 Actions.AbandonQuest = {
 	args = { 1, 1 },
+	calls = { "AbandonQuest" },
 	label = function(id)
 		return "Abandon " .. questName(id)
 	end,
@@ -365,7 +387,8 @@ end
 
 Actions.Waypoint = {
 	args = { 2, 3 },
-	decimals = true,
+	decimals = 2, -- how many of the numbers may have decimals
+	calls = { "SetUserWaypoint" },
 	label = function(x, y, map)
 		map = mapFor(map)
 		local info = map and C_Map.GetMapInfo(map)
@@ -410,7 +433,7 @@ function ns.ParseAction(code)
 	local args = {}
 	for part in (list:find("%S") and list .. "," or ""):gmatch("(.-),") do
 		part = strtrim(part)
-		if not (part:match("^%d+$") or action.decimals and part:match("^%d+%.%d+$")) or #part > 9 then
+		if not (part:match("^%d+$") or #args < (action.decimals or 0) and part:match("^%d+%.%d+$")) or #part > 9 then
 			return nil
 		end
 		args[#args + 1] = tonumber(part)

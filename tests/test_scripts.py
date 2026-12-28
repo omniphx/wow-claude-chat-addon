@@ -210,23 +210,54 @@ def test_auction_is_posted_once():
     assert game.do("PostAuction(1, 11, 1000)") and "only have 10" in game.click()
     assert game.do("PostAuction(4, 1, 1000)") and "bound to you" in (game.click() and game.run() and game.note())
     game.set("LISTED[6] = 1000")
-    assert game.do("PostAuction(6, 1, 1000)") and "different versions" in game.click()
+    assert game.do("PostAuction(6, 1, 1000)").startswith("[Review: ")
+    game.click()
+    assert "Prices differ" in game.note()
+    game.run()
+    assert "different versions" in game.note()
     assert game.did() == []
 
 
-def test_refused_or_blocked_auction_can_be_tried_again():
+def test_auction_errors_never_offer_a_second_post():
     game = Game()
     game.set("LISTED[1] = 1000; AuctionHouseFrame:Show()")
     game.do("PostAuction(1, 1, 1000)")
     game.click()
+    first = game.link
+    game.do("PostAuction(1, 2, 1000)")
+    assert "busy" in game.click() and len(game.did()) == 1  # one at a time, so answers are not mixed up
     game.g.STUB.Fire("AUCTION_HOUSE_SHOW_ERROR", 10)
-    assert "refused 1 Wool Cloth" in game.chat()[-1]
-    game.click()
-    assert len(game.did()) == 2
-    game.g.STUB.Fire("ADDON_ACTION_BLOCKED", "ClaudeChat", "PostCommodity()")
-    assert "did not let the addon" in game.chat()[-1]
+    assert "1 Wool Cloth at 10s each may not be posted" in game.chat()[-1]
+    game.g.STUB.Fire("AUCTION_HOUSE_AUCTION_CREATED", 1)
+    assert "Posted" not in game.chat()[-1]
+    second, game.link = game.link, first
+    game.g.STUB.Fire("ADDON_ACTION_BLOCKED", "ClaudeChat", "Frame:SetPoint()")
+    assert "already done" in game.click() and game.did() == []
+    game.link = second
     game.click()
     assert len(game.did()) == 1
+    game.do("PostAuction(1, 1, 1000)")
+    game.g.STUB.Advance(6)  # no answer came; do not wait for ever
+    game.click()
+    assert len(game.did()) == 1
+
+
+def test_blocked_calls_are_not_reported_as_done():
+    game = Game()
+    game.set("LISTED[1] = 1000; AuctionHouseFrame:Show()")
+    game.do("PostAuction(1, 1, 1000)")
+    game.click()
+    game.g.STUB.Fire("ADDON_ACTION_BLOCKED", "OtherAddon", "PostCommodity()")
+    game.g.STUB.Fire("ADDON_ACTION_BLOCKED", "ClaudeChat", "PostCommodity()")
+    assert "did not let the addon" in game.chat()[-1]
+    game.did()
+    game.click()  # it was not posted, so it can be
+    assert len(game.did()) == 1
+    # Reported while the call is still running.
+    game.set("C_QuestLog.AbandonQuest = function() STUB.Fire('ADDON_ACTION_BLOCKED', 'ClaudeChat', 'UNKNOWN()') end")
+    game.do("AbandonQuest(11)")
+    game.click()
+    assert "did not let the addon" in game.run() and game.g.ClaudeChatRunFrame.rows[1].run.text != "Done"
 
 
 def test_auction_house_price_warning_is_shown_before_confirming():
@@ -236,6 +267,15 @@ def test_auction_house_price_warning_is_shown_before_confirming():
     assert "Not posted yet" in game.click()
     game.click()
     assert "warns about this price" in game.note() and game.did() == []
+    game.g.STUB.Fire("AUCTION_HOUSE_CLOSED")  # the warning went with the window
+    game.g.STUB.Advance(2)
+    game.run()
+    assert "has changed" in game.note() and "warns" not in game.note() and game.did() == []
+    game.run()  # warned again
+    game.click()
+    game.run()
+    assert game.did() == []  # too quick to have read the warning
+    game.g.STUB.Advance(2)
     game.run()
     assert game.did() == ["confirm 0:1 2 1 1000"]
 
@@ -257,7 +297,11 @@ def test_reviewed_price_must_not_change_under_the_player():
     assert game.box and game.did() == []
     game.set("LISTED[1] = 9000")
     game.run()
-    assert "has changed" in game.note() and game.did() == []
+    assert "has changed" in game.note() and "far below the cheapest one listed, at 90s" in game.note() and game.did() == []
+    game.set("AuctionHouseFrame:Hide()")
+    game.run()
+    assert "Open the auction house" in game.note() and "far below" in game.note()
+    game.set("AuctionHouseFrame:Show()")
     game.run()
     assert len(game.did()) == 1
 
@@ -301,6 +345,15 @@ def test_waypoint():
     assert game.do("Waypoint(48.2, 32.8)") == "[Run: Set a waypoint at 48.2, 32.8 in Loch Modan]"
     game.click()
     assert game.did() == ["waypoint 1432/0.482/0.328"]
+    game.do("Waypoint(48.2, 32.8)")  # offered here, clicked in another zone
+    game.set("C_Map.GetBestMapForUnit = function() return 1453 end; C_Map.GetMapInfo = function(id) return { name = 'Map ' .. id } end")
+    game.click()
+    assert game.box.rows[1].what.text.endswith("in Map 1453") and "has changed" in game.note() and game.did() == []
+    game.set("C_Map.GetBestMapForUnit = function() return 1500 end")  # and moved on with the box open
+    game.run()
+    assert game.box.rows[1].what.text.endswith("in Map 1500") and game.did() == []
+    game.run()
+    assert game.did() == ["waypoint 1500/0.482/0.328"]
     game.do("Waypoint(10, 20, 1415)")
     assert "does not allow waypoints" in game.click()
     game.do("Waypoint(480, 20)")
@@ -326,7 +379,7 @@ REVIEWED = [
     "do local NUM_BAG_SLOTS end NUM_BAG_SLOTS=-1", "C_AuctionHouse.PostCommodity('0:1',2,1,1)", "TomTom:AddWaypoint(1,0.5,0.5,{})",
     "ClaudeChat.SellGreys() SendMail('a')", "SendMail('a') ClaudeChat.SellGreys()", "ClaudeChat.SellGreys(SendMail('a'))",
     "ClaudeChat.Equip(4,5)", "ClaudeChat.Equip()", "ClaudeChat.Equip(4.5)", "ClaudeChat.Equip(-4)", "ClaudeChat.Equip(1e3)",
-    "ClaudeChat.Nothing(1)", "ClaudeChat.PostAuction(1,5)", "ClaudeChat.PostAuction(1,5,9999999999)", "ClaudeChat.Waypoint(1..2,3)",
+    "ClaudeChat.Nothing(1)", "ClaudeChat.PostAuction(1,5)", "ClaudeChat.PostAuction(1,5,9999999999)", "ClaudeChat.Waypoint(1..2,3)", "ClaudeChat.Waypoint(1,2,3.5)",
 ]
 
 
@@ -358,8 +411,22 @@ def test_reviewed_script_runs_and_reports():
     game.click()
     assert game.run().endswith("5") and game.g.SOMETHING == 5
     game.set("function AreDangerousScriptsAllowed() return false end")
+    game.g.STUB.Advance(2)
     game.click()
     assert "scripts turned off" in game.run()
+
+
+def test_double_click_runs_a_reviewed_script_once():
+    game = Game()
+    game.offer("/run SendMail('Bob')", "/run SendMail('Eve')")
+    game.click()
+    game.run()
+    game.run()
+    assert game.did() == ["mail Bob"]
+    game.g.STUB.Advance(2)
+    assert game.box.rows[1].run.text == "Run again"
+    game.run()
+    assert game.did() == ["mail Bob"]
 
 
 def test_scripts_that_cannot_be_shown_whole_are_refused():
@@ -442,6 +509,8 @@ def test_script_lines_survive_tidying():
     for written in (code, "- " + code, "2. " + code, "`" + code + "`", "```lua\n" + code + "\n```"):
         assert brain.chat_text(written) == code, written
     assert brain.chat_text("**Sure**\n" + code) == "Sure\n" + code
+    for cut in range(1, 12):
+        assert brain.chat_text("a" * (6000 - cut) + "\n/run ClaudeChat.SellGreys()").endswith("a\n...")
     long = brain.chat_text("a" * 5950 + "\n/run " + "x" * 200)
     assert "/run" not in long and long.endswith("\n...")
 

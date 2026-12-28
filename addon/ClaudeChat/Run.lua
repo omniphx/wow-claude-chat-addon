@@ -38,8 +38,9 @@ for name in ([[
 end
 
 -- Offers by id: codes, and per code whether it is done and must not repeat
--- (done), has run (ran), or waits for the auction house's price warning
--- (confirm). `direct` means that the link itself runs it.
+-- (done), when it ran (ran), what it was said to do (labels), and the visit
+-- in which the auction house warned about the price (confirm). `direct`
+-- means that the link itself runs it.
 local offers, order, count = {}, {}, 0
 local frame
 
@@ -101,6 +102,8 @@ end
 ----------------------------------------------------------------------
 
 local last -- what ran most recently, for when the game reports it blocked
+local CHANGED = "This has changed. Read it again, then press Run."
+local render
 
 local function runCode(code)
 	-- /run asks for consent the first time it is used. Leave that to the game.
@@ -134,15 +137,18 @@ local function perform(offer, n)
 	if blocked then
 		return blocked
 	end
-	last = { offer = offer, n = n, at = GetTime() }
+	last = { offer = offer, n = n, at = GetTime(), calls = action and action.calls or {}, running = true }
 	local ok, text, once
 	if action then
 		ok, text, once = pcall(action.act, offer, n, unpack(args))
 	else
 		ok, text = pcall(runCode, code)
 	end
-	if ok then
-		offer.ran[n] = true
+	last.running = false
+	if last.blocked then
+		return -- already said so
+	elseif ok then
+		offer.ran[n] = GetTime()
 		offer.done[n] = once or nil
 		if text then
 			ns.Note(ns.Plain(text))
@@ -152,15 +158,37 @@ local function perform(offer, n)
 	end
 end
 
--- The game reports a refused call by event, not as an error.
+-- The game reports a refused call by event, not as an error: during the
+-- call, or just after it. Other parts of the addon can be refused things
+-- too, so afterwards only a function that was just used counts.
+local function isAboutLast(what)
+	if not last or GetTime() - last.at > 2 then
+		return false
+	elseif last.running then
+		return true
+	end
+	for _, name in ipairs(last.calls) do
+		if what:find(name, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
 local watch = CreateFrame("Frame")
 watch:RegisterEvent("ADDON_ACTION_BLOCKED")
 watch:RegisterEvent("ADDON_ACTION_FORBIDDEN")
 watch:SetScript("OnEvent", function(_, _, addon, what)
-	if addon == ns.ADDON and last and GetTime() - last.at < 2 then
-		last.offer.done[last.n], last.offer.ran[last.n] = nil, nil
-		last = nil
-		ns.Note("The game did not let the addon do that (" .. ns.Plain(ns.Clean(what) or "?") .. ").")
+	what = tostring(ns.Clean(what) or "?")
+	if addon ~= ns.ADDON or not isAboutLast(what) then
+		return
+	end
+	last.blocked = true
+	last.offer.done[last.n], last.offer.ran[last.n] = nil, nil
+	ns.ForgetPost()
+	ns.Note("The game did not let the addon do that (" .. ns.Plain(what) .. ").")
+	if frame and frame.offer and frame:IsShown() then
+		render()
 	end
 end)
 
@@ -214,16 +242,17 @@ local function createFrame()
 	return f
 end
 
-local render
-
 local function onRun(n)
 	local offer, row = frame.offer, frame.rows[n]
 	if not (offer and offer.codes[n]) then
 		return
 	end
+	if offer.ran[n] and GetTime() - offer.ran[n] < 1 then
+		return -- a double click
+	end
 	-- What the player read must still be true, or they read it again.
-	if reasonToAsk(offer, n) ~= row.shown then
-		row.status = "This has changed. Read it again, then press Run."
+	if reasonToAsk(offer, n) ~= row.shown or describe(offer.codes[n]) ~= row.label then
+		row.status = CHANGED
 		return render()
 	end
 	row.status = perform(offer, n)
@@ -263,9 +292,9 @@ function render()
 			part:SetShown(code ~= nil)
 		end
 		if code then
-			row.shown = reasonToAsk(offer, n)
-			local note = row.status or row.shown or ""
-			row.what:SetText(ns.Plain(describe(code)))
+			row.shown, row.label = reasonToAsk(offer, n), describe(code)
+			local note = row.status and row.shown and row.status .. "\n" .. row.shown or row.status or row.shown or ""
+			row.what:SetText(ns.Plain(row.label))
 			row.code:SetText(ns.Plain(code)) -- "|" codes could hide or recolour text
 			row.note:SetText(ns.Plain(note))
 			row.note:SetTextColor(1, 0.3, 0.3)
@@ -285,7 +314,7 @@ function render()
 end
 
 -- Opens the box for one offer, or for the newest when no id is given.
-function ns.ReviewScript(id)
+function ns.ReviewScript(id, changed)
 	local offer = offers[id or order[#order]]
 	if not offer then
 		ns.Note(id and "That script is no longer available. Ask Claude for it again."
@@ -298,6 +327,10 @@ function ns.ReviewScript(id)
 		row.status = nil
 	end
 	render()
+	if changed then
+		frame.rows[1].status = CHANGED
+		render()
+	end
 end
 
 ----------------------------------------------------------------------
@@ -336,7 +369,10 @@ local function offerCodes(codes)
 	-- The time keeps links from before a /reload from pointing at a newer
 	-- script.
 	local id = string.format("%x-%d", ns.Now(), count)
-	local offer = { codes = codes, done = {}, ran = {}, confirm = {} }
+	local offer = { codes = codes, done = {}, ran = {}, confirm = {}, labels = {} }
+	for n, code in ipairs(codes) do
+		offer.labels[n] = describe(code)
+	end
 	offer.direct = #codes == 1 and not reasonToAsk(offer, 1)
 	offers[id] = offer
 	order[#order + 1] = id
@@ -348,7 +384,7 @@ local function offerCodes(codes)
 		return
 	end
 	local label = #codes > 1 and "Review " .. #codes .. " scripts"
-		or (offer.direct and "Run: " or "Review: ") .. describe(codes[1])
+		or (offer.direct and "Run: " or "Review: ") .. offer.labels[1]
 	label = ns.Plain(label:gsub("[%[%]]", ""))
 	ns.Print("   " .. ns.COLOR .. "|H" .. LINK .. id .. "|h[" .. label .. "]|h|r", nil, nil, nil, true)
 end
@@ -386,8 +422,8 @@ local function onLink(id, button)
 	local blocked = action and not offer.done[1] and action.blocked(unpack(args))
 	if blocked then
 		return ns.Note(ns.Plain(blocked))
-	elseif not offer.done[1] and reasonToAsk(offer, 1) then
-		return ns.ReviewScript(id)
+	elseif not offer.done[1] and (reasonToAsk(offer, 1) or describe(offer.codes[1]) ~= offer.labels[1]) then
+		return ns.ReviewScript(id, true)
 	end
 	local problem = perform(offer, 1)
 	if problem then

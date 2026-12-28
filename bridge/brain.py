@@ -134,7 +134,7 @@ def chat_text(reply: str) -> str:
     if len(text) > 6000:
         text = text[:6000]
         head, _, tail = text.rpartition("\n")
-        if SCRIPT_LINE.match(tail):  # half a script is worse than none
+        if re.match(r"[\s\-*\d.)`]*/", tail):  # half a script is worse than none
             text = head
         text = text.rstrip() + "\n..."
     return text
