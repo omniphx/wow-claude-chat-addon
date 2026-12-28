@@ -1,6 +1,6 @@
 ## Interface: 16001, 16002
 ## Title: |cffd97757Claude|rChat
-## Notes: Talk to Claude from the chat box. Type /claude to start. Needs the ClaudeChat bridge running on this computer.
+## Notes: Talk to Claude from the chat box (type /claude; needs the ClaudeChat bridge running on this computer), and let Claude apps on this computer see your game.
 ## Version: 1.0.0
 ## Category: Chat
 ## IconTexture: Interface\Icons\INV_Misc_Note_01

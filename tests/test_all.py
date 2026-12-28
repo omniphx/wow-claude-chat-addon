@@ -1,7 +1,7 @@
 """End-to-end tests: the real addon code running in Lua 5.1 against a
 stand-in game client, talking to the real bridge code through real files.
 
-    uv run --with lupa --with pillow python tests/test_all.py
+    uv run --with lupa --with pillow --with mcp python tests/test_all.py
 """
 
 from __future__ import annotations
@@ -21,12 +21,15 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "bridge"))
+sys.path.insert(0, str(ROOT / "mcp-server"))
 sys.path.insert(0, str(ROOT))
 
 import beacon  # noqa: E402
 import brain  # noqa: E402
 import bridge  # noqa: E402
+import gamestate  # noqa: E402
 import install  # noqa: E402
+import register  # noqa: E402
 
 ADDON = ROOT / "addon" / "ClaudeChat"
 bridge.log = lambda text: None
@@ -49,6 +52,7 @@ class Game:
         self.wow_dir = wow_dir
         self.lua = lupa.LuaRuntime(unpack_returned_tuples=True)
         self.lua.execute((ROOT / "tests" / "wowstub.lua").read_text())
+        self.lua.execute(f"math.randomseed({random.randrange(1 << 30)})")  # the game seeds it; ids must differ
         self.g = self.lua.globals()
         self.stub = self.g.STUB
         self.stub.screenW, self.stub.screenH = screen
@@ -511,12 +515,12 @@ def test_claude_gets_its_own_chat_window():
     other = Game(world.wow, saved=game.saved_variables(), windows={4: "Loot"})
     other.advance(2)
     other.slash("status")
-    assert other.messages(other.g.ChatFrame4) == [] and "mode instant" in other.messages(other.g.ChatFrame1)[-1]
+    assert other.messages(other.g.ChatFrame4) == [] and "mode instant" in other.messages(other.g.ChatFrame1)[-2]
 
     game.slash("window off")
     assert "Claude is back in the main chat window." in game.messages(main)[-1]
-    game.slash("status")
-    assert len(game.messages(main)) == before + 2
+    game.slash("status")  # two lines: the connection, and sharing
+    assert len(game.messages(main)) == before + 3
     world.close()
 
 
@@ -667,6 +671,203 @@ def test_stale_requests_are_not_answered():
     world.bridge.receive({"id": "old", "char": "A-B", "t": 1000, "kind": "msg", "text": "hi", "hashes": {}, "ctx": {}}, "reload")
     assert world.bridge.jobs.empty()
     world.close()
+
+
+def log_lines(world) -> list[str]:
+    return (world.wow / "Logs" / "General.log").read_text().splitlines()
+
+
+def test_game_state_is_shared_through_the_game_log():
+    world = World()
+    game = Game(world.wow, game_log=True)
+    state = gamestate.GameState(world.wow)
+    state.refresh()
+    assert state.freshness()["state"] == "no_data"
+
+    game.advance(4)  # the first pass comes a few seconds after the interface loads
+    state.refresh()
+    assert set(state.sections) == set(gamestate.SECTIONS)
+    assert state.get("character")["name"] == "Thorgrim" and state.get("bags")["freeSlots"] == 9
+    assert state.freshness(game.g.time())["state"] == "live" and state.every == 10
+    game.slash("status")
+    assert "Sharing game info with Claude apps on this computer: on, refreshed every 10s" in game.chat()[-1]
+
+    # While nothing changes, a pass writes a single line.
+    before = len(log_lines(world))
+    game.advance(40)
+    added = log_lines(world)[before:]
+    assert len(added) == 4 and all(" beat " in line for line in added)
+
+    # A change arrives with the next pass, and only its section is written.
+    before = len(log_lines(world))
+    game.lua.execute('function GetRealZoneText() return "Wetlands" end')
+    game.advance(10)
+    state.refresh()
+    assert state.get("location")["zone"] == "Wetlands"
+    added = log_lines(world)[before:]
+    assert " beat " in added[-1] and all(" snap " in line and " location " in line for line in added[:-1])
+
+    # Something that no longer applies is taken away.
+    game.lua.execute('local was = UnitExists; function UnitExists(unit) return unit ~= "target" and was(unit) end')
+    game.advance(10)
+    state.refresh()
+    assert state.get("target") is None and state.get("group") is not None
+
+    # The game hides values in combat, so the slower sections wait for it to end.
+    game.stub.inCombat = True
+    game.lua.execute("function GetMoney() return 999999 end")
+    game.stub.Fire("PLAYER_MONEY")
+    game.advance(40)
+    state.refresh()
+    assert state.get("status")["inCombat"] is True
+    assert state.get("character")["money"] == "12g 34s 56c" and state.get("stats")["strength"] == 46
+    game.stub.inCombat = False
+    game.stub.Fire("PLAYER_REGEN_ENABLED")
+    game.advance(10)
+    state.refresh()
+    assert state.get("character")["money"] == "99g 99s 99c" and "inCombat" not in state.get("status")
+
+    # Turned off in the game: said once, then nothing more is written.
+    game.slash("share off")
+    state.refresh()
+    assert state.freshness(game.g.time())["state"] == "sharing_off"
+    before = len(log_lines(world))
+    game.advance(40)
+    assert len(log_lines(world)) == before
+    game.slash("share 5")
+    state.refresh()
+    assert state.freshness(game.g.time())["state"] == "live" and state.every == 5
+    assert state.freshness(game.g.time() + 600)["state"] == "stale"
+
+    game.stub.Fire("PLAYER_LOGOUT")
+    state.refresh()
+    assert state.freshness(game.g.time())["state"] == "logged_out"
+    assert state.get("character")["name"] == "Thorgrim", "the last snapshot stays readable"
+
+    # A reload is a new session: what the old one said is dropped.
+    game = Game(world.wow, saved=game.saved_variables(), game_log=True)
+    game.lua.execute("function IsInGroup() return false end")
+    game.advance(4)
+    state.refresh()
+    assert state.freshness(game.g.time())["state"] == "live" and state.every == 5
+    assert state.get("group") is None and state.get("target")["name"] == "Mottled Boar"
+    assert state.get("location")["zone"] == "Loch Modan"
+
+    # The game starts its log afresh when it launches.
+    (world.wow / "Logs" / "General.log").write_text("")
+    state.refresh()
+    assert state.freshness()["state"] == "no_data"
+    world.close()
+
+
+def test_chat_messages_fill_in_when_nothing_is_shared():
+    world = World()
+    game = Game(world.wow, saved={"config": {"share": False}}, game_log=True)
+    game.advance(5)
+    state = gamestate.GameState(world.wow)
+    state.refresh()
+    assert state.freshness()["state"] == "no_data"
+    game.slash("where should I go?")
+    state.refresh()
+    assert state.freshness(game.g.time())["state"] == "from_chat_message"
+    assert state.get("character")["name"] == "Thorgrim" and state.get("quests")[1]["title"] == "Rat Catching"
+
+    # Sharing takes over as soon as it starts.
+    game.slash("share on")
+    state.refresh()
+    assert state.freshness(game.g.time())["state"] == "live" and all(s.live for s in state.sections.values())
+    world.close()
+
+
+def test_snapshot_can_be_searched_and_summarized():
+    world = World()
+    game = Game(world.wow, game_log=True)
+    game.advance(4)
+    state = gamestate.GameState(world.wow)
+    state.refresh()
+    assert gamestate.search(state, "rough ARROW")["matches"] == [{"in": "bags.items", "match": "Rough Arrow x200"}]
+    assert gamestate.search(state, "skinning")["matches"] == [{"in": "skills.Professions", "match": "Skinning 96/150"}]
+    quest = gamestate.search(state, "tunnel rat")["matches"]
+    assert [m["in"] for m in quest] == ["quests"] and quest[0]["match"]["title"] == "Rat Catching"
+    assert gamestate.search(state, "hearthstone thelsamar")["matches"] == [{"in": "character", "match": {"hearthstone": "Thelsamar"}}]
+    assert gamestate.search(state, "no such thing")["matches"] == []
+    assert "note" in gamestate.search(state, "a", limit=3)
+
+    bags = state.get("bags")
+    assert gamestate.summarize("bags", bags) == f"9 of {bags['totalSlots']} slots free, 2 kinds of item"
+    assert gamestate.summarize("quests", state.get("quests")).endswith("ready to turn in")
+    assert gamestate.summarize("skills", state.get("skills")) == "by Professions"
+    assert gamestate.summarize("talents", {"chosen": ["Frenzy 3/5", "Ferocity 5/5"]}) == "2 talents chosen"
+    assert gamestate.summarize("talents", state.get("talents")) == "by Beast Mastery"
+    world.close()
+
+
+def test_mcp_server_answers_claude_apps():
+    try:
+        from mcp import Client, StdioServerParameters
+    except ImportError:
+        print("      (skipped: needs the mcp package; add --with mcp)")
+        return
+    import asyncio
+
+    world = World()
+    game = Game(world.wow, game_log=True)
+    game.advance(4)
+
+    async def ask():
+        server = StdioServerParameters(
+            command=sys.executable, args=[str(ROOT / "mcp-server" / "server.py"), "--wow-dir", str(world.wow)])
+        async with Client(server) as client:
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+            assert set(tools) == {"wow_overview", "wow_details", "wow_search"}
+            assert all(tool.annotations.read_only_hint for tool in tools.values())
+            assert "wow_overview" in client.instructions
+
+            async def call(name, **arguments):
+                result = await client.call_tool(name, arguments)
+                assert not result.is_error, result.content
+                return json.loads(result.content[0].text)
+
+            overview = await call("wow_overview")
+            assert overview["freshness"]["state"] == "live"
+            assert overview["character"]["name"] == "Thorgrim" and overview["target"]["name"] == "Mottled Boar"
+            assert "Forever" in overview["game"] and "bags" in overview["moreWithWowDetails"]
+            assert "bags" not in overview
+
+            details = await call("wow_details", sections=["bags", "Quests", "mail"])
+            assert details["bags"]["items"] == ["Light Feather x10", "Rough Arrow x200"]
+            assert details["quests"][1]["title"] == "Rat Catching" and details["unknownSections"]["asked"] == ["mail"]
+            everything = await call("wow_details", sections=["all"])
+            assert set(gamestate.SECTIONS) <= set(everything)
+
+            # The server follows the game while it runs.
+            game.lua.execute('function GetRealZoneText() return "Wetlands" end')
+            game.advance(10)
+            assert (await call("wow_overview"))["location"]["zone"] == "Wetlands"
+            found = await call("wow_search", query="light feather")
+            assert found["matches"] == [{"in": "bags.items", "match": "Light Feather x10"}]
+
+    asyncio.run(ask())
+    world.close()
+
+
+def test_registering_with_the_desktop_app_keeps_what_is_there():
+    folder = Path(tempfile.mkdtemp(prefix="claudechat-test-"))
+    config = folder / "claude_desktop_config.json"
+    original = json.dumps({"mcpServers": {"postgres": {"command": "pg"}}, "theme": "dark"})
+    config.write_text(original)
+    entry = {"command": "/venv/python", "args": ["/repo/mcp-server/server.py"]}
+    assert register.set_desktop_entry(config, entry)
+    assert json.loads(config.read_text()) == {"mcpServers": {"postgres": {"command": "pg"}, "wow": entry}, "theme": "dark"}
+    assert (folder / "claude_desktop_config.json.before-claudechat").read_text() == original
+    assert not register.set_desktop_entry(config, entry), "nothing to change the second time"
+    assert register.set_desktop_entry(config, None)
+    assert json.loads(config.read_text()) == {"mcpServers": {"postgres": {"command": "pg"}}, "theme": "dark"}
+    assert not register.set_desktop_entry(config, None)
+
+    fresh = folder / "new" / "claude_desktop_config.json"  # no config file yet
+    assert register.set_desktop_entry(fresh, entry) and json.loads(fresh.read_text()) == {"mcpServers": {"wow": entry}}
+    shutil.rmtree(folder, ignore_errors=True)
 
 
 if __name__ == "__main__":

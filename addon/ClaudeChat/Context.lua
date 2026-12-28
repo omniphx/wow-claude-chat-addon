@@ -640,10 +640,10 @@ end
 
 -- Returns tables keyed by section name: the encoded JSON text of each
 -- section that could be read, a checksum of that text, and the error for
--- each section that failed.
-function ns.Snapshot()
+-- each section that failed. `names` limits the work to those sections.
+function ns.Snapshot(names)
 	local text, hashes, errors = {}, {}, {}
-	for _, name in ipairs(ORDER) do
+	for _, name in ipairs(names or ORDER) do
 		local ok, data = pcall(sections[name])
 		if ok and data ~= nil then
 			local okJSON, json = pcall(ns.JSON, data)

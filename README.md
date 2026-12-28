@@ -6,6 +6,10 @@ Every message carries a snapshot of your game (character, location, gear, bags,
 quest log, skills, talents, spells, reputation, group, target), so Claude can
 answer questions like "which of these quests should I do first?" directly.
 
+The same snapshot is also shared with the Claude apps on your computer (the
+Claude desktop app, Claude Code) through an MCP server, so you can ask Claude
+about your character from outside the game while you play.
+
 Built for WoW Forever (interface 16001). Claude can only talk; it cannot press
 keys or act in the game. If you ask it for a script, you can run it
 with a click.
@@ -16,6 +20,8 @@ with a click.
 - `bridge/` is a small program that runs on the same computer while you play.
   Addons cannot use the network, so the bridge carries messages to Claude and
   back.
+- `mcp-server/` lets Claude apps on the same computer read your game. It does
+  not need the bridge.
 - `install.py` copies the addon into the game folder.
 
 ## Setup
@@ -54,6 +60,7 @@ with a click.
 | `/claude context` | Show what game information is being sent. |
 | `/claude status` | Show the connection state. |
 | `/claude check` | Look for a reply again after a long wait. |
+| `/claude share on` / `off` / `<seconds>` | Share your game info with the Claude apps on this computer (on by default), and how often it is refreshed (default 10 seconds). |
 
 `/cl` is a shorter alias. Slash commands typed on the Claude line go to the
 normal chat box, so `/dance` and macros work as usual.
@@ -108,6 +115,41 @@ time.
 screenshot, if messages often fail to arrive, try `/claude cell 6` (larger
 squares) or `/claude lossless on` (uncompressed screenshots).
 
+## Claude apps on your computer (MCP)
+
+To ask Claude about your game from the Claude desktop app or Claude Code
+instead of the chat box:
+
+```
+python3 mcp-server/register.py
+```
+
+This sets up the server's Python environment and adds a server named `wow` to
+the Claude desktop app (its config file is copied to
+`claude_desktop_config.json.before-claudechat` first) and to Claude Code for
+every project. Quit and reopen the desktop app afterwards. Use `--no-desktop`
+or `--no-code` to leave one of them alone, and `--uninstall` to remove it.
+
+While you are logged in, the addon writes the parts of the snapshot that
+changed to the game's log (`Logs/General.log`) every 10 seconds, and the server
+reads them from there. Claude gets three read-only tools:
+
+| Tool | What it returns |
+|---|---|
+| `wow_overview` | Who and where the character is, buffs, pet, group, target, how current the data is, and what else there is. |
+| `wow_details` | Any of: stats, equipment, bags, quests, skills, talents, spells, reputation, addons. |
+| `wow_search` | Everything that mentions a name: "do I have any Healing Potions?", "which quest needs Tunnel Rat Ears?" |
+
+Every answer says how current it is: live, or from when the character logged
+out or the game was closed. The log is a file on your own computer that the
+game starts afresh at each launch; sharing adds a few hundred kilobytes to it
+per hour of play. `/claude share off` stops it. Before sharing has started in a
+session, the server falls back to the snapshot that went with your last
+`/claude` message.
+
+If the server cannot find the game folder, register it with
+`--wow-dir '/path/to/World of Warcraft/_forever_'`.
+
 ## Bridge options
 
 ```
@@ -125,12 +167,15 @@ The tests run the real addon code in Lua 5.1 against a stand-in game client and
 the real bridge code, through real screenshot and addon files:
 
 ```
-uv run --with lupa --with pillow python tests/test_all.py
+uv run --with lupa --with pillow --with mcp python tests/test_all.py
 uv run --with lupa python tests/test_scripts.py
 ```
+
+They also start the MCP server and call its tools the way a Claude app does.
 
 ## Uninstall
 
 ```
 python3 install.py --uninstall
+python3 mcp-server/register.py --uninstall
 ```

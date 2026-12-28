@@ -22,7 +22,7 @@ local _, ns = ...
 
 local DB
 
-local DEFAULTS = { cell = 4, mode = "instant", lossless = false }
+local DEFAULTS = { cell = 4, mode = "instant", lossless = false, share = true, shareEvery = 10 }
 local PENDING_MAX_AGE = 900 -- seconds before an unanswered request is dropped
 local ACK_TIMEOUT = 6 -- seconds to wait for the bridge to confirm receipt
 local REPLY_TIMEOUT = 180 -- seconds of polling before giving up on a reply
@@ -623,6 +623,163 @@ function ns.Send(kind, text)
 		schedulePoll(firstPollDelay())
 	end
 end
+
+----------------------------------------------------------------------
+-- Outbound: sharing the snapshot with programs on this computer
+----------------------------------------------------------------------
+
+-- Shares the game snapshot with programs on this computer by writing it to
+-- the game's log, where the ClaudeChat MCP server reads it. That is how
+-- Claude apps outside the game can see the character while the game runs.
+-- Nothing here needs the bridge. It lives in this file, not one of its
+-- own, because the game only notices new addon files when it starts.
+--
+-- Lines written, each starting with "ClaudeChat1":
+--   snap <session> <time> <section> <n> <of> <adler32 of the text> <base64>
+--        one section's JSON text, split over lines
+--   gone <session> <time> <section>    a section that no longer applies
+--   beat <session> <time> <seconds>    every section is current as of now;
+--                                      the next pass comes in <seconds>
+--   bye  <session> <time> <reason>     logout (or /reload), or off
+-- A session is one UI load. A section is written again only when it changes.
+
+local FULL_EVERY = 30 -- seconds between looks at the slower sections
+local DEFAULT_EVERY, MIN_EVERY, MAX_EVERY = 10, 2, 300
+
+-- Sections that change from moment to moment are read on every pass. The
+-- others are read when the game reports a change, and every FULL_EVERY
+-- seconds in any case.
+local VOLATILE = { "location", "status", "group", "target" }
+
+local CHANGES = {
+	"BAG_UPDATE_DELAYED", "PLAYER_EQUIPMENT_CHANGED", "UPDATE_INVENTORY_DURABILITY", "QUEST_LOG_UPDATE",
+	"PLAYER_LEVEL_UP", "PLAYER_MONEY", "SKILL_LINES_CHANGED", "SPELLS_CHANGED", "UPDATE_FACTION",
+	"CHARACTER_POINTS_CHANGED", "PLAYER_REGEN_ENABLED", "ZONE_CHANGED_NEW_AREA",
+}
+
+local session -- one per UI load
+local written = {} -- section -> checksum of the text last written
+local changed = true -- something outside the volatile sections may have changed
+local lastFull
+local sharing = false -- whether the last pass reached the log
+
+local function shareEvery()
+	local seconds = tonumber(DB.config.shareEvery) or DEFAULT_EVERY
+	return math.max(MIN_EVERY, math.min(MAX_EVERY, seconds))
+end
+
+local function shareLine(kind, rest)
+	return canLog() and pcall(C_Log.LogMessage, string.format("%s %s %s %d %s", LOG_TAG, kind, session, ns.Now(), rest)) or false
+end
+
+local function writeSection(name, text, hash)
+	local data = ns.Base64(text)
+	local total = math.ceil(#data / LOG_CHUNK)
+	for i = 1, total do
+		local chunk = data:sub((i - 1) * LOG_CHUNK + 1, i * LOG_CHUNK)
+		if not shareLine("snap", string.format("%s %d %d %s %s", name, i, total, hash, chunk)) then
+			return false
+		end
+	end
+	return true
+end
+
+local function sharePass()
+	if not session or DB.config.share == false or not canLog() then
+		return
+	end
+	-- The game hides many values in combat. The slower sections wait until
+	-- it is over instead of being written with holes in them.
+	local inCombat = ns.Clean(UnitAffectingCombat("player")) and true or false
+	local now = GetTime()
+	local full = not inCombat and (changed or not lastFull or now - lastFull >= FULL_EVERY)
+	local names = full and ns.SECTION_ORDER or VOLATILE
+	if full then
+		changed, lastFull = false, now
+	end
+
+	sharing = false
+	local text, hashes, errors = ns.Snapshot(names)
+	for _, name in ipairs(names) do
+		local hash = hashes[name]
+		if hash ~= written[name] and not errors[name] then
+			local ok
+			if hash then
+				ok = writeSection(name, text[name], hash)
+			else
+				ok = shareLine("gone", name)
+			end
+			if not ok then
+				return
+			end
+			written[name] = hash
+		end
+	end
+	sharing = shareLine("beat", tostring(shareEvery()))
+end
+
+local function shareTick()
+	C_Timer.After(shareEvery(), shareTick)
+	pcall(sharePass)
+end
+
+-- For /claude share: "on", "off", or the number of seconds between passes.
+function ns.SetShare(arg)
+	local cfg = DB.config
+	local seconds = tonumber(arg)
+	if arg == "off" then
+		if cfg.share ~= false and session then
+			shareLine("bye", "off")
+		end
+		cfg.share = false
+		sharing = false
+	elseif arg == "on" or seconds then
+		if seconds then
+			cfg.shareEvery = math.max(MIN_EVERY, math.min(MAX_EVERY, math.floor(seconds)))
+		end
+		if cfg.share == false then
+			written, changed = {}, true -- start again from a full snapshot
+		end
+		cfg.share = true
+		pcall(sharePass)
+	else
+		return false
+	end
+	return true
+end
+
+-- For /claude status.
+function ns.ShareStatus()
+	if not canLog() then
+		return "not possible here (this game has no log for addons to write to)"
+	elseif DB.config.share == false then
+		return "off (/claude share on starts it)"
+	elseif sharing then
+		return "on, refreshed every " .. shareEvery() .. "s (/claude share off stops it)"
+	end
+	return "on, nothing written yet"
+end
+
+local sharer = CreateFrame("Frame")
+sharer:RegisterEvent("PLAYER_ENTERING_WORLD")
+sharer:RegisterEvent("PLAYER_LOGOUT")
+for _, event in ipairs(CHANGES) do
+	pcall(sharer.RegisterEvent, sharer, event) -- an event this client lacks is an error
+end
+sharer:SetScript("OnEvent", function(_, event)
+	if event == "PLAYER_LOGOUT" then
+		if session and DB and DB.config.share ~= false then
+			shareLine("bye", "logout")
+		end
+		return
+	end
+	changed = true
+	if event == "PLAYER_ENTERING_WORLD" and not session then
+		session = string.format("%x%04x", ns.Now(), math.random(0, 0xffff))
+		-- A few seconds in, once the game has filled in bags and quests.
+		C_Timer.After(3, shareTick)
+	end
+end)
 
 ----------------------------------------------------------------------
 -- Startup

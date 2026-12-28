@@ -1,4 +1,5 @@
 bridge/.venv/
+mcp-server/.venv/
 bridge/state/
 bridge/config.json
 __pycache__/

@@ -269,6 +269,7 @@ local function status()
 		ns.SendPath(), left, total, ns.PendingCount(), ns.bridge and "seen" or "not seen yet",
 		cfg.mode, cfg.cell, cfg.lossless and ", lossless screenshots" or ""
 	))
+	ns.Note("Sharing game info with Claude apps on this computer: " .. ns.ShareStatus() .. ".")
 end
 
 -- Shows what Claude is being told about the game, section by section.
@@ -357,6 +358,7 @@ local function help()
 	ns.Note("/claude window  -  give Claude its own chat window (tab); /claude window off closes it. Right-clicking a [Claude] tag offers the same.")
 	ns.Note("/claude run  -  review the last script Claude sent, with a button to run it")
 	ns.Note("/claude off | reset | check | status | context")
+	ns.Note("/claude share on|off|<seconds>  -  let Claude apps on this computer read your game info (through the ClaudeChat MCP server), and how often it is refreshed")
 	ns.Note("/claude mode instant|reload  -  reload sends by reloading the UI (slower, always works)")
 	ns.Note("/claude cell <2|4|6|8>, /claude lossless on|off  -  for games that send by screenshot: grid size, uncompressed files")
 end
@@ -392,6 +394,14 @@ local function command(msg)
 	elseif lower == "reset" or lower == "clear" then
 		ns.ForgetLog()
 		ns.Send("reset")
+	elseif lower == "share" then
+		ns.Note("Sharing game info with Claude apps on this computer: " .. ns.ShareStatus() .. ".")
+	elseif lower:match("^share%s+%w+$") then
+		if ns.SetShare(lower:match("^share%s+(%w+)$")) then
+			ns.Note("Sharing game info with Claude apps on this computer: " .. ns.ShareStatus() .. ".")
+		else
+			ns.Note("Use /claude share on, /claude share off, or /claude share <seconds between updates>.")
+		end
 	elseif lower:match("^mode%s+%a+$") then
 		local mode = lower:match("^mode%s+(%a+)$")
 		if mode == "instant" or mode == "reload" then
