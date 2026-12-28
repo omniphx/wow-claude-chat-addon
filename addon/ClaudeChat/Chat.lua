@@ -31,7 +31,11 @@ function ns.ShowReply(reply)
 		ns.Note(ns.Plain(reply.text or "Something went wrong."))
 	else
 		printLines(ns.Tag() .. " ", reply.text or "", 1, 0.86, 0.76)
-		ns.OfferScripts(reply.text or "")
+		-- A problem with a script must not cost the player other replies.
+		local ok, err = pcall(ns.OfferScripts, reply.text or "")
+		if not ok then
+			ns.Note("Could not offer that script: " .. ns.Plain(tostring(err)))
+		end
 	end
 	ns.AlertWindow()
 end

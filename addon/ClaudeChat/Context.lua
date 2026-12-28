@@ -12,7 +12,7 @@ local Array = ns.Array
 
 local sections = {}
 local ORDER = {
-	"character", "location", "status", "stats", "equipment", "bags", "quests",
+	"character", "location", "status", "stats", "equipment", "bags", "gear", "quests",
 	"skills", "talents", "spells", "reputation", "group", "target", "addons",
 }
 
@@ -94,6 +94,7 @@ function sections.location()
 		local info = C_Map.GetMapInfo(mapID)
 		if info then
 			l.map = S(info.name)
+			l.mapID = mapID
 			local parent = info.parentMapID and info.parentMapID > 0 and C_Map.GetMapInfo(info.parentMapID)
 			if parent then
 				l.region = S(parent.name)
@@ -301,8 +302,7 @@ end
 function sections.bags()
 	local b = {}
 	local free, total = 0, 0
-	local counts, order = {}, {}
-	local gear = Array()
+	local counts, order, ids = {}, {}, {}
 	for bag = 0, NUM_BAG_SLOTS or 4 do
 		local slots = S(C_Container.GetContainerNumSlots(bag)) or 0
 		total = total + slots
@@ -316,10 +316,8 @@ function sections.bags()
 						counts[name] = 0
 						order[#order + 1] = name
 					end
+					ids[name] = ids[name] or S(info.itemID)
 					counts[name] = counts[name] + (S(info.stackCount) or 1)
-				end
-				if #gear < 40 then
-					gear[#gear + 1] = bagGear(info)
 				end
 			end
 		end
@@ -333,13 +331,34 @@ function sections.bags()
 			b.moreItems = #order - 150
 			break
 		end
-		items[#items + 1] = counts[name] > 1 and (name .. " x" .. counts[name]) or name
+		items[#items + 1] = (counts[name] > 1 and (name .. " x" .. counts[name]) or name)
+			.. (ids[name] and " #" .. ids[name] or "")
 	end
 	b.items = items
-	if #gear > 0 then
-		b.gear = gear
-	end
 	return b
+end
+
+local MAX_GEAR = 24
+
+-- Wearable items in the bags. Its own section, so that picking up a feather
+-- does not send it all again.
+function sections.gear()
+	local items, more = Array(), 0
+	for bag = 0, NUM_BAG_SLOTS or 4 do
+		for slot = 1, S(C_Container.GetContainerNumSlots(bag)) or 0 do
+			local info = C_Container.GetContainerItemInfo(bag, slot)
+			local item = info and bagGear(info)
+			if item and #items < MAX_GEAR then
+				items[#items + 1] = item
+			elseif item then
+				more = more + 1
+			end
+		end
+	end
+	if #items == 0 then
+		return nil
+	end
+	return { items = items, moreItems = more > 0 and more or nil }
 end
 
 ----------------------------------------------------------------------

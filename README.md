@@ -48,7 +48,7 @@ with a click.
 | `/claude` | Start talking to Claude. Enter keeps opening the Claude line until you use another channel (`/s`, `/p`, a whisper reply). |
 | `/claude <message>` | Send one message without changing channel. |
 | `/claude window` | Give Claude its own chat window. It starts as a tab next to General; drag the tab to undock it, like any chat window. While its tab is selected, Enter talks to Claude. `/claude window off` (or closing the window) puts Claude back in the main chat. Right-clicking a `[Claude]` tag in chat offers the same as **Move to New Window**, as the game does for `[Party]`; left-clicking the tag opens the Claude line. |
-| `/claude run` | Review the last script Claude sent. Scripts also get a link under the reply: **[Run]** runs everyday ones at once (showing game information, selling grey items, posting an auction, setting a waypoint, equipping gear that is already bound), and **[Review script]** shows the exact code of any other, with a **Run** button. Several scripts in one reply, such as one per auction or per quest to abandon, share a box with a **Run** button each. |
+| `/claude run` | Open the last thing Claude offered to run, or right-click its link. |
 | `/claude off` | Leave Claude mode. |
 | `/claude reset` | Make Claude forget the conversation. |
 | `/claude context` | Show what game information is being sent. |
@@ -57,6 +57,22 @@ with a click.
 
 `/cl` is a shorter alias. Slash commands typed on the Claude line go to the
 normal chat box, so `/dance` and macros work as usual.
+
+### Things Claude can offer to do
+
+Ask for something and Claude can put a link under its reply. Nothing happens
+until you click it.
+
+| Ask for | What happens |
+|---|---|
+| "Sell my greys" | **[Run]** sells up to 12 grey stacks at an open merchant, so that all of them can be bought back. |
+| "Post my wool cloth" | The addon finds the item and compares the price with a merchant's and with the auction house search on your screen. It asks first if the price looks low or there is nothing to compare it with. |
+| "What should I wear?" | One link per swap. It asks first if the item may bind to you. |
+| "Which quests should I drop?" | Always asks first, with the quest's name. |
+| "Where is that?" | **[Run]** sets a waypoint. |
+| Any other script | **[Review]** shows the whole code, with a **Run** button. |
+
+Several offers in one reply share a box with a **Run** button each.
 
 ## How messages travel
 
@@ -110,6 +126,7 @@ the real bridge code, through real screenshot and addon files:
 
 ```
 uv run --with lupa --with pillow python tests/test_all.py
+uv run --with lupa python tests/test_scripts.py
 ```
 
 ## Uninstall
