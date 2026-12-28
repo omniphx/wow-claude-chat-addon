@@ -230,7 +230,7 @@ def test_snapshot_reads_the_game():
     assert state["location"]["zone"] == "Loch Modan" and state["location"]["coords"] == "46.1, 13.8"
     assert state["equipment"]["mainHand"] == 'Magician\'s "Staff" (uncommon, ilvl 24, durability 7%)'
     assert state["bags"]["items"] == ["Light Feather x10", "Rough Arrow x200"] and state["bags"]["freeSlots"] == 9
-    assert state["quests"][1] == {"title": "Rat Catching", "level": 15, "zone": "Loch Modan",
+    assert state["quests"][1] == {"id": 416, "title": "Rat Catching", "level": 15, "zone": "Loch Modan",
                                   "readyToTurnIn": True, "objectives": ["Tunnel Rat Ear: 12/12 (done)"]}
     assert state["skills"] == {"Professions": ["Skinning 96/150", "Leatherworking 80/150"]}
     assert state["talents"] == {"Beast Mastery": {"points": 6, "chosen": ["Talent 1.1 3/5", "Talent 1.2 3/5"]}}

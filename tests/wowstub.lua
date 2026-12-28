@@ -40,6 +40,9 @@ function Methods:SetColorTexture(r, g, b, a) self.color = { r, g, b, a } end
 function Methods:SetText(t) self.text = t or ""; fire(self, "OnTextChanged", false) end
 function Methods:GetText() return self.text end
 function Methods:GetStringWidth() return 48 end
+function Methods:GetStringHeight() return self.text == "" and 0 or 14 end
+function Methods:SetShown(on) if on then self:Show() else self:Hide() end end
+function Methods:SetEnabled(on) self.disabled = not on end
 function Methods:SetAttribute(k, v) self.attrs[k] = v end
 function Methods:GetAttribute(k) return self.attrs[k] end
 function Methods:RegisterEvent(event)
@@ -103,6 +106,7 @@ function STUB.Type(box, text)
 	box.text = text
 	fire(box, "OnTextChanged", true)
 end
+function STUB.Click(button) if not button.disabled then fire(button, "OnClick", "LeftButton") end end
 function STUB.Enter(box) fire(box, "OnEnterPressed") end
 
 ----------------------------------------------------------------------
@@ -149,6 +153,12 @@ NUM_BAG_SLOTS = 4
 FACTION_STANDING_LABEL5, FACTION_STANDING_LABEL6 = "Friendly", "Honored"
 Enum = { SpellBookSpellBank = { Player = 0, Pet = 1 }, SpellBookItemType = { None = 0, Spell = 1 } }
 
+function tostringall(...)
+	local out = { ... }
+	for i = 1, select("#", ...) do out[i] = tostring(out[i]) end
+	return unpack(out, 1, select("#", ...))
+end
+function strjoin(sep, ...) return table.concat({ ... }, sep) end
 function strtrim(s) return (s:gsub("^%s+", ""):gsub("%s+$", "")) end
 function hooksecurefunc(tbl, name, hook)
 	local original = tbl[name]

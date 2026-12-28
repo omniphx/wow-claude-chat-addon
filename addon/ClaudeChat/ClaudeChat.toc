@@ -10,4 +10,6 @@ Util.lua
 Context.lua
 Transport.lua
 Window.lua
+Actions.lua
+Run.lua
 Chat.lua

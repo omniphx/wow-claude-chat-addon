@@ -31,6 +31,11 @@ function ns.ShowReply(reply)
 		ns.Note(ns.Plain(reply.text or "Something went wrong."))
 	else
 		printLines(ns.Tag() .. " ", reply.text or "", 1, 0.86, 0.76)
+		-- A problem with a script must not cost the player other replies.
+		local ok, err = pcall(ns.OfferScripts, reply.text or "")
+		if not ok then
+			ns.Note("Could not offer that script: " .. ns.Plain(tostring(err)))
+		end
 	end
 	ns.AlertWindow()
 end
@@ -350,6 +355,7 @@ local function help()
 	ns.Note("/claude  -  talk to Claude; Enter keeps opening the Claude line until you use another channel")
 	ns.Note("/claude <message>  -  send one message")
 	ns.Note("/claude window  -  give Claude its own chat window (tab); /claude window off closes it. Right-clicking a [Claude] tag offers the same.")
+	ns.Note("/claude run  -  review the last script Claude sent, with a button to run it")
 	ns.Note("/claude off | reset | check | status | context")
 	ns.Note("/claude mode instant|reload  -  reload sends by reloading the UI (slower, always works)")
 	ns.Note("/claude cell <2|4|6|8>, /claude lossless on|off  -  for games that send by screenshot: grid size, uncompressed files")
@@ -375,6 +381,8 @@ local function command(msg)
 		end
 	elseif lower == "help" or lower == "?" then
 		help()
+	elseif lower == "run" then
+		ns.ReviewScript()
 	elseif lower == "status" then
 		status()
 	elseif lower == "context" then
