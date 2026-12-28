@@ -24,9 +24,152 @@ local LINK = "addon:ClaudeChat:run:"
 local RISKY = {
 	"SendMail", "SetSendMailMoney", "AcceptTrade", "SetTradeMoney", "DeleteCursorItem",
 	"SendChatMessage", "GuildDisband", "GuildUninvite", "GuildBank", "PlaceAuctionBid",
-	"PostItem", "PostCommodity", "BuyMerchantItem", "UseContainerItem", "loadstring",
+	"PostItem", "PostCommodity", "PostAuction", "BuyMerchantItem", "UseContainerItem", "loadstring",
 	"RunScript", "getfenv", "_G", "AbandonQuest", "EquipItemByName",
 }
+
+----------------------------------------------------------------------
+-- Posting auctions
+----------------------------------------------------------------------
+
+-- Scripts post through ClaudeChat.PostAuction(name, count, copperEach), so
+-- that the addon, not the script, finds the item and checks the price.
+local LOW = 0.7 -- share of the cheapest listing below which the player is asked
+
+local function coins(copper)
+	local text = ""
+	local gold, silver = math.floor(copper / 10000), math.floor(copper / 100) % 100
+	if gold > 0 then
+		text = gold .. "g "
+	end
+	if silver > 0 then
+		text = text .. silver .. "s "
+	end
+	if copper % 100 > 0 or text == "" then
+		text = text .. copper % 100 .. "c"
+	end
+	return strtrim(text)
+end
+
+-- The first stack with this name that can be sold, or nil.
+local function findInBags(name)
+	for bag = 0, NUM_BAG_SLOTS or 4 do
+		for slot = 1, ns.Clean(C_Container.GetContainerNumSlots(bag)) or 0 do
+			local info = C_Container.GetContainerItemInfo(bag, slot)
+			local link = info and ns.Clean(info.hyperlink)
+			local itemName = info and (ns.Clean(info.itemName) or link and link:match("%[(.-)%]"))
+			if itemName == name and not ns.Clean(info.isBound) then
+				return { bag = bag, slot = slot, id = ns.Clean(info.itemID), link = link, stack = ns.Clean(info.stackCount) or 1 }
+			end
+		end
+	end
+end
+
+-- The lowest price each in the auction house search now on screen, or nil.
+local function cheapestSeen(id)
+	local best
+	local function consider(price)
+		price = ns.Clean(price)
+		if type(price) == "number" and price > 0 and (not best or price < best) then
+			best = price
+		end
+	end
+	pcall(function()
+		if C_AuctionHouse and C_AuctionHouse.GetBrowseResults then
+			for _, result in ipairs(C_AuctionHouse.GetBrowseResults()) do
+				if result.itemKey and result.itemKey.itemID == id then
+					consider(result.minPrice)
+				end
+			end
+			if C_AuctionHouse.GetCommoditySearchResultInfo then
+				local first = C_AuctionHouse.GetCommoditySearchResultInfo(id, 1)
+				consider(first and first.unitPrice)
+			end
+		elseif GetNumAuctionItems and GetAuctionItemInfo then
+			for i = 1, GetNumAuctionItems("list") do
+				local info = { GetAuctionItemInfo("list", i) }
+				if info[17] == id and (info[3] or 0) > 0 then
+					consider(info[10] and info[10] / info[3])
+				end
+			end
+		end
+	end)
+	return best and math.floor(best)
+end
+
+-- Reads a script that is one PostAuction call and nothing else.
+local function auctionTarget(code)
+	local name, count, price = code:match('^ClaudeChat%.PostAuction%(%s*"([^"\\]+)"%s*,%s*(%d+)%s*,%s*(%d+)%s*%);?$')
+	if not name then
+		name, count, price = code:match("^ClaudeChat%.PostAuction%(%s*'([^'\\]+)'%s*,%s*(%d+)%s*,%s*(%d+)%s*%);?$")
+	end
+	return name and { name = name, count = tonumber(count), price = tonumber(price) }
+end
+
+-- Describes an auction, and says whether the player should be asked first.
+local function checkAuction(post)
+	local text = string.format("Posts %d %s at %s each.", post.count, ns.Plain(post.name), coins(post.price))
+	local item = findInBags(post.name)
+	if not item then
+		return text .. " It is not in your bags, or is bound to you.", true
+	end
+	local vendor = ns.Clean((select(11, C_Item.GetItemInfo(item.link or item.id))))
+	if vendor and post.price < vendor then
+		return text .. " A merchant pays more: " .. coins(vendor) .. " each.", true
+	end
+	local cheapest = cheapestSeen(item.id)
+	if not cheapest then
+		return text .. " No price to compare with; search for it at the auction house first to get one.", false
+	end
+	text = text .. " Cheapest listed: " .. coins(cheapest) .. "."
+	if post.price < cheapest * LOW then
+		return text .. " This is far below that.", true
+	end
+	return text, false
+end
+
+ClaudeChat = ClaudeChat or {}
+
+-- Errors are shown in chat by whatever ran the script.
+function ClaudeChat.PostAuction(name, count, price)
+	if type(name) ~= "string" or type(count) ~= "number" or type(price) ~= "number" or count < 1 or price < 1 then
+		error("it needs an item name, a count and a price each in copper", 0)
+	end
+	local window = AuctionHouseFrame or AuctionFrame
+	if not (window and window:IsShown()) then
+		error("open the auction house first", 0)
+	end
+	local item = findInBags(name)
+	if not item then
+		error(name .. " is not in your bags, or is bound to you", 0)
+	end
+	local DURATION = 2 -- the middle of the three lengths
+	local confirm
+	if C_AuctionHouse and C_AuctionHouse.PostItem then
+		local place = ItemLocation:CreateFromBagAndSlot(item.bag, item.slot)
+		local commodity = Enum.ItemCommodityStatus and Enum.ItemCommodityStatus.Commodity
+		if commodity and C_AuctionHouse.GetItemCommodityStatus(place) == commodity then
+			confirm = C_AuctionHouse.PostCommodity(place, DURATION, count, price)
+		else
+			confirm = C_AuctionHouse.PostItem(place, DURATION, count, nil, price)
+		end
+	elseif PostAuction and ClickAuctionSellItemButton then
+		if count > item.stack then
+			error("the stack in your bags holds only " .. item.stack, 0)
+		end
+		ClearCursor();
+		(C_Container.PickupContainerItem or PickupContainerItem)(item.bag, item.slot)
+		ClickAuctionSellItemButton()
+		ClearCursor()
+		PostAuction(count * price, count * price, DURATION, count, 1)
+	else
+		error("this game client has no way to post auctions", 0)
+	end
+	if confirm then
+		error("the game wants this one confirmed; post it in the auction house window", 0)
+	end
+	ns.Note((checkAuction({ name = name, count = count, price = price })))
+end
 
 ----------------------------------------------------------------------
 -- Which scripts may skip the box
@@ -67,9 +210,6 @@ local SAFE = set([[
 	GetItemInfo GetContainerNumSlots GetContainerItemInfo GetContainerItemLink
 
 	C_Container.UseContainerItem UseContainerItem C_MerchantFrame.SellAllJunkItems
-	C_AuctionHouse.PostItem C_AuctionHouse.PostCommodity C_AuctionHouse.CalculateItemDeposit
-	C_AuctionHouse.CalculateCommodityDeposit PostAuction ClickAuctionSellItemButton
-	C_Container.PickupContainerItem PickupContainerItem ClearCursor
 	C_Container.SortBags SetRaidTarget C_QuestLog.AddQuestWatch C_QuestLog.RemoveQuestWatch
 	UiMapPoint.CreateFromCoordinates C_Map.SetUserWaypoint C_Map.ClearUserWaypoint
 	C_Map.CanSetUserWaypointOnMap C_SuperTrack.SetSuperTrackedUserWaypoint
@@ -84,10 +224,6 @@ local SAFE_OBJECTS = set("ItemLocation MerchantFrame AuctionHouseFrame AuctionFr
 -- skips the box only if it checks for grey quality. This catches a careless
 -- script, not a devious one; the merchant's buyback tab is the way back.
 local SELLS = set("C_Container.UseContainerItem UseContainerItem")
-
--- The game posts one auction per click, so a script that tries more goes to
--- the box.
-local POSTS = set("C_AuctionHouse.PostItem C_AuctionHouse.PostCommodity PostAuction")
 
 -- Splits code into tokens: names (with their dots, as in C_Map.GetMapInfo),
 -- numbers, strings and single symbols. Returns nil for anything it does not
@@ -189,6 +325,11 @@ local function runsDirectly(code)
 	if item then
 		return alreadyBound(item)
 	end
+	local post = auctionTarget(code)
+	if post then
+		local _, ask = checkAuction(post)
+		return not ask
+	end
 	local tokens = tokenize(code)
 	if not tokens then
 		return false
@@ -239,16 +380,11 @@ local function runsDirectly(code)
 		end
 	end
 
-	local sells, checksGrey, posts, loops, functions = false, false, 0, false, false
+	local sells, checksGrey, functions = false, false, false
 	for i = 1, #tokens do
 		if tokens[i].kind == "name" then
-			posts = posts + (POSTS[text(i)] and 1 or 0)
-			loops = loops or text(i) == "for"
 			functions = functions or text(i) == "function"
 		end
-	end
-	if posts > 1 or posts == 1 and (loops or functions) then
-		return false
 	end
 	local brackets = {} -- the brackets open at this point
 	for i = 1, #tokens do
@@ -349,6 +485,10 @@ local function noteFor(code)
 	elseif quest then
 		local name = C_QuestLog.GetTitleForQuestID and ns.Clean(C_QuestLog.GetTitleForQuestID(quest))
 		return "Abandons the quest " .. ns.Plain(name or "number " .. quest) .. ". Its progress is lost.", true
+	end
+	local post = auctionTarget(code)
+	if post then
+		return checkAuction(post)
 	end
 	local found = {}
 	for _, name in ipairs(RISKY) do
