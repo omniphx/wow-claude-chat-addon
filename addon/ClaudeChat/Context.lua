@@ -262,7 +262,8 @@ function sections.equipment()
 	for id, slot in ipairs(SLOTS) do
 		local link = S(GetInventoryItemLink("player", id))
 		if link then
-			local text = linkName(link)
+			local itemID = link:match("|Hitem:(%d+)")
+			local text = linkName(link) .. (itemID and " #" .. itemID or "")
 			local detail = {}
 			local _, _, quality = C_Item.GetItemInfo(link)
 			quality = S(quality)

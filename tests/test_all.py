@@ -232,7 +232,7 @@ def test_snapshot_reads_the_game():
     assert state["character"]["name"] == "Thorgrim" and state["character"]["level"] == 23
     assert state["character"]["money"] == "12g 34s 56c"
     assert state["location"]["zone"] == "Loch Modan" and state["location"]["coords"] == "46.1, 13.8"
-    assert state["equipment"]["mainHand"] == 'Magician\'s "Staff" (uncommon, ilvl 24, durability 7%)'
+    assert state["equipment"]["mainHand"] == 'Magician\'s "Staff" #2077 (uncommon, ilvl 24, durability 7%)'
     assert state["bags"]["items"] == ["Light Feather x10", "Rough Arrow x200"] and state["bags"]["freeSlots"] == 9
     assert state["quests"][1] == {"id": 416, "title": "Rat Catching", "level": 15, "zone": "Loch Modan",
                                   "readyToTurnIn": True, "objectives": ["Tunnel Rat Ear: 12/12 (done)"]}

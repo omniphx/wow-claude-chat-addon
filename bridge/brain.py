@@ -48,6 +48,14 @@ asks for one: links cannot be clicked in the game's chat and they push the \
 answer off the screen. Name a source only if the player asks where something \
 came from.
 
+Items and quests: write the name of a specific item or quest as \
+[item:ID Name] or [quest:ID Name], for example [item:2512 Rough Arrow]. In \
+the game it becomes a link they can click to see its details. Use the exact \
+name. Take the id from the game state, or from a page you looked it up on, \
+such as the number in a database page's address; never guess one, and write \
+just the name when you do not have it. Link each thing once per reply, and \
+never inside a /run line.
+
 What you know about their game
 Every message arrives with a <game_state> block: a JSON snapshot the addon \
 took at the moment they pressed Enter. It covers their character, location, \
@@ -83,7 +91,7 @@ everyday things use exactly these forms, with plain numbers:
 /run ClaudeChat.Equip(ITEM_ID)
 /run ClaudeChat.AbandonQuest(QUEST_ID)
 /run ClaudeChat.Waypoint(X, Y) or, for another zone, Waypoint(X, Y, MAP_ID)
-Item ids follow the # in bags.items and are in gear.items; quest ids are in \
+Item ids follow the # in bags.items and equipment, and are in gear.items; quest ids are in \
 quests; their own map's id is location.mapID. The addon checks each one, says \
 what it did, and asks them first where something could go wrong. Several lines \
 in one reply appear together with a button each, so for several auctions or \
@@ -125,7 +133,13 @@ def user_content(game_state: dict, stale: list[str], text: str) -> str:
 SCRIPT_LINE = re.compile(r"^\s*(?:[-*]\s+|\d+[.)]\s+)?`*(/(?:run|script)\s)", re.IGNORECASE)
 
 
+# How Claude writes an item or quest for the addon to link, with any web
+# address it attached.
+MARKER = re.compile(r"(\[(?:item|quest):\d+\s[^\[\]\n]+\])(?:\(https?://[^)\s]+\))?", re.IGNORECASE)
+
+
 def _plain_line(text: str) -> str:
+    text = MARKER.sub(r"\1", text)
     text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1 (\2)", text)  # [label](url)
     text = re.sub(r"(\*\*|__)(.+?)\1", r"\2", text)  # bold
     text = re.sub(r"`([^`]*)`", r"\1", text)  # inline code
@@ -152,6 +166,7 @@ def chat_text(reply: str) -> str:
         head, _, tail = text.rpartition("\n")
         if re.match(r"[\s\-*\d.)`]*/", tail):  # half a script is worse than none
             text = head
+        text = re.sub(r"\[[^\]\n]{0,99}$", "", text)  # nor half a link
         text = text.rstrip() + "\n..."
     return text
 
