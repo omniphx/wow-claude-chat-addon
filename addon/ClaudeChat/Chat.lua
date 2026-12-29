@@ -16,13 +16,14 @@ local history, historyAt = {}, 0
 -- Printing
 ----------------------------------------------------------------------
 
--- `show` turns a line into chat text; without it the line is shown literally.
-local function printLines(prefix, text, r, g, b, show)
-	show = show or ns.Plain
+-- `render` turns a line into chat text; without it the line is shown
+-- literally. `links` is passed on to it.
+local function printLines(prefix, text, r, g, b, render, links)
+	render = render or ns.Plain
 	local first = true
 	for line in (text .. "\n"):gmatch("(.-)\r?\n") do
 		if line:find("%S") then
-			ns.Print((first and prefix or "   ") .. show(line), r, g, b, true)
+			ns.Print((first and prefix or "   ") .. render(line, links), r, g, b, true)
 			first = false
 		end
 	end
@@ -37,7 +38,8 @@ end
 -- click shows the tooltip and shift-click shares it. The link, name and
 -- colour come from the game. If the game's name for that id is not the one
 -- Claude wrote, the id is wrong, and only the name is shown.
-local MARKER = "%[(%a+):(%d+)%s+([^%[%]\n]+)%]"
+local MARKER = "%[(%a+):(%d+)%s([^%[%]\n]+)%]"
+local MAX_LINKS = 20 -- per reply; the rest are shown as plain names
 local LOAD_WAIT = 1.5 -- seconds to wait for names the game has to look up
 
 local function sameName(a, b)
@@ -60,15 +62,11 @@ local function ownedLink(id, name)
 			return link
 		end
 	end
-	for bag = 0, C_Container and (NUM_BAG_SLOTS or 4) or -1 do
-		for slot = 1, ns.Clean(C_Container.GetContainerNumSlots(bag)) or 0 do
-			local info = C_Container.GetContainerItemInfo(bag, slot)
-			local link = info and matches(info.hyperlink)
-			if link then
-				return link
-			end
-		end
-	end
+	local found
+	ns.EachItem(function(_, _, info)
+		found = found or matches(info.hyperlink)
+	end)
+	return found
 end
 
 -- Each returns the link, false if the id does not belong to that name, or
@@ -107,14 +105,31 @@ local function findLink(kind, id, name, load)
 		return false
 	end
 	local ok, link = pcall(find, tonumber(id), name, load)
-	if not ok then
-		return false
+	return ok and link -- false after an error, nil while loading
+end
+
+-- Looks up what a reply names. `links` holds the answers by marker, and
+-- `missing` the names the game still has to load.
+local function lookUp(reply)
+	local links, missing, count = {}, {}, 0
+	for line in ((not reply.err and reply.text or "") .. "\n"):gmatch("(.-)\n") do
+		for kind, id, name in (ns.IsScriptLine(line) and "" or line):gmatch(MARKER) do
+			local key = kind .. id .. name
+			if links[key] == nil and not missing[key] then
+				count = count + 1
+				local link = count <= MAX_LINKS and findLink(kind, id, name, true)
+				links[key] = link
+				if link == nil then
+					missing[key] = { kind, id, name }
+				end
+			end
+		end
 	end
-	return link
+	return links, missing
 end
 
 -- One line of a reply as chat text. Everything but the links is literal.
-local function withLinks(line)
+local function withLinks(line, links)
 	if ns.IsScriptLine(line) then
 		return ns.Plain(line)
 	end
@@ -125,34 +140,23 @@ local function withLinks(line)
 			break
 		end
 		out[#out + 1] = ns.Plain(line:sub(at, from - 1))
-		local link = findLink(kind, id, name)
-		out[#out + 1] = link or ns.Plain(LINKS[kind:lower()] and name or line:sub(from, to))
+		out[#out + 1] = links[kind .. id .. name]
+			or ns.Plain(LINKS[kind:lower()] and strtrim(name) or line:sub(from, to))
 		at = to + 1
 	end
 	out[#out + 1] = ns.Plain(line:sub(at))
 	return table.concat(out)
 end
 
--- Whether a reply names something the game still has to look up.
-local function isLoading(reply, load)
-	local loading = false
-	if not reply.err then
-		for kind, id, name in (reply.text or ""):gmatch(MARKER) do
-			loading = findLink(kind, id, name, load) == nil or loading
-		end
-	end
-	return loading
-end
-
 ----------------------------------------------------------------------
 -- Replies
 ----------------------------------------------------------------------
 
-local function show(reply)
+local function show(reply, links)
 	if reply.err then
 		ns.Note(ns.Plain(reply.text or "Something went wrong."))
 	else
-		printLines(ns.Tag() .. " ", reply.text or "", 1, 0.86, 0.76, withLinks)
+		printLines(ns.Tag() .. " ", reply.text or "", 1, 0.86, 0.76, withLinks, links)
 		-- A problem with a script must not cost the player other replies.
 		local ok, err = pcall(ns.OfferScripts, reply.text or "")
 		if not ok then
@@ -165,11 +169,21 @@ end
 -- Replies held back until their names are loaded, oldest first.
 local held = {}
 
+local function isReady(entry)
+	for key, marker in pairs(entry.missing) do
+		local link = findLink(marker[1], marker[2], marker[3])
+		if link ~= nil then
+			entry.links[key], entry.missing[key] = link, nil
+		end
+	end
+	return not next(entry.missing) or GetTime() >= entry.deadline
+end
+
 -- Shows the held replies that are ready, or all of them.
 local function release(all)
-	while held[1] and (all or GetTime() >= held[1].deadline or not isLoading(held[1].reply)) do
-		local reply = table.remove(held, 1).reply
-		local ok, err = pcall(show, reply)
+	while held[1] and (all or isReady(held[1])) do
+		local entry = table.remove(held, 1)
+		local ok, err = pcall(show, entry.reply, entry.links)
 		if not ok then
 			ns.Note("Could not show a reply: " .. ns.Plain(tostring(err)))
 		end
@@ -177,27 +191,56 @@ local function release(all)
 end
 
 local function poll()
-	release()
 	if held[1] then
-		C_Timer.After(0.1, poll)
+		C_Timer.After(0.1, poll) -- first, so that an error cannot stop the queue
+		release()
 	end
 end
 
 function ns.ShowReply(reply)
-	local loading = isLoading(reply, true)
-	if not loading and not held[1] then
-		return show(reply)
+	local links, missing = lookUp(reply)
+	if not next(missing) and not held[1] then
+		return show(reply, links)
 	end
-	held[#held + 1] = { reply = reply, deadline = GetTime() + LOAD_WAIT }
+	held[#held + 1] = { reply = reply, links = links, missing = missing, deadline = GetTime() + LOAD_WAIT }
 	if #held == 1 then
 		C_Timer.After(0.1, poll)
 	end
 end
 
-local leaving = CreateFrame("Frame")
-leaving:RegisterEvent("PLAYER_LOGOUT") -- also fires for /reload
-leaving:SetScript("OnEvent", function()
-	release(true)
+-- A reply still held at logout or /reload is kept for the next session: the
+-- bridge has already delivered it and will not do so again.
+local keeper = CreateFrame("Frame")
+keeper:RegisterEvent("PLAYER_LOGOUT")
+keeper:RegisterEvent("PLAYER_ENTERING_WORLD")
+keeper:SetScript("OnEvent", function(self, event)
+	if type(ClaudeChatDB) ~= "table" then
+		return
+	end
+	if event == "PLAYER_LOGOUT" then
+		for _, entry in ipairs(held) do
+			ClaudeChatDB.held = ClaudeChatDB.held or {}
+			table.insert(ClaudeChatDB.held, { char = ns.Char(), text = entry.reply.text, err = entry.reply.err })
+		end
+		held = {}
+		return
+	end
+	self:UnregisterEvent("PLAYER_ENTERING_WORLD")
+	-- After Window.lua has put the old lines back, or this would come twice.
+	C_Timer.After(2, function()
+		local kept, others = ClaudeChatDB.held or {}, {}
+		for _, reply in ipairs(kept) do
+			if reply.char ~= ns.Char() then
+				others[#others + 1] = reply
+			end
+		end
+		ClaudeChatDB.held = #others > 0 and others or nil
+		for _, reply in ipairs(kept) do
+			if reply.char == ns.Char() then
+				ns.ShowReply(reply)
+			end
+		end
+	end)
 end)
 
 local function say(text)

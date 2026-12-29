@@ -84,9 +84,10 @@ Several offers in one reply share a box with a **Run** button each.
 ### Items and quests
 
 When Claude names an item or quest it knows the id of, the name is a link like
-the ones players post: click it for the details, shift-click to share it. If
-the id turns out to be for something else, you see the plain name instead. To
-share a link, open the game's own chat line first, not Claude's.
+the ones players post: click it to see the details. If the id turns out to be
+for something else, or the game does not have the name in time, you see the
+plain name instead. To share a link, start a line in another channel first
+(`/s` or `/p`), then shift-click it.
 
 ## How messages travel
 

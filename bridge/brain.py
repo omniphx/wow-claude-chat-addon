@@ -42,16 +42,16 @@ offer. When they ask for something that is naturally a list (a route, a \
 rotation, steps), put one short item per line. Go longer only when they ask \
 for depth.
 
-Never list sources. Do not add a "Sources" section, links, URLs or site \
-names to a reply, including after a web search, even though the search tool \
-asks for one: links cannot be clicked in the game's chat and they push the \
-answer off the screen. Name a source only if the player asks where something \
+Never list sources. Do not add a "Sources" section, web links, URLs or \
+site names to a reply, including after a web search, even though the search \
+tool asks for one: web addresses cannot be clicked in the game's chat and \
+they push the answer off the screen. Name a source only if the player asks where something \
 came from.
 
 Items and quests: write the name of a specific item or quest as \
 [item:ID Name] or [quest:ID Name], for example [item:2512 Rough Arrow]. In \
 the game it becomes a link they can click to see its details. Use the exact \
-name. Take the id from the game state, or from a page you looked it up on, \
+name, without the count or # number the game state puts after it. Take the id from the game state, or from a page you looked it up on, \
 such as the number in a database page's address; never guess one, and write \
 just the name when you do not have it. Link each thing once per reply, and \
 never inside a /run line.
@@ -166,7 +166,8 @@ def chat_text(reply: str) -> str:
         head, _, tail = text.rpartition("\n")
         if re.match(r"[\s\-*\d.)`]*/", tail):  # half a script is worse than none
             text = head
-        text = re.sub(r"\[[^\]\n]{0,99}$", "", text)  # nor half a link
+        else:
+            text = re.sub(r"\[[^\]\n]{0,99}$", "", text)  # nor half a link
         text = text.rstrip() + "\n..."
     return text
 

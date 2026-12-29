@@ -45,7 +45,7 @@ local function itemName(id)
 end
 
 -- Calls fn(bag, slot, info) for every filled bag slot.
-local function eachItem(fn)
+function ns.EachItem(fn)
 	if not C_Container then
 		return
 	end
@@ -63,7 +63,7 @@ end
 -- different items, as with "of the Bear" and "of the Eagle".
 local function inBags(id, unboundOnly)
 	local found
-	eachItem(function(bag, slot, info)
+	ns.EachItem(function(bag, slot, info)
 		if S(info.itemID) ~= id or unboundOnly and S(info.isBound) then
 			return
 		end
@@ -84,7 +84,7 @@ local BUYBACK = 12 -- a merchant keeps this many; more in one go could not all b
 
 local function greys()
 	local list = {}
-	eachItem(function(bag, slot, info)
+	ns.EachItem(function(bag, slot, info)
 		if S(info.quality) ~= 0 or S(info.hasNoValue) or S(info.isLocked) then
 			return
 		end

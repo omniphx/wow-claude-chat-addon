@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import traceback
 
 from test_scripts import Game, brain
@@ -146,13 +147,106 @@ def test_one_bad_reply_does_not_hold_up_the_rest():
     assert "Could not show a reply" in game.chat()[-2] and game.chat()[-1].endswith("two")
 
 
-def test_held_replies_are_shown_before_leaving_or_starting_over():
-    for leave in ("STUB.Fire('PLAYER_LOGOUT')", "SlashCmdList.CLAUDECHAT('reset')"):
-        game = new_game()
-        before = len(game.chat())
-        reply(game, "one [item:900 Far Sword]")
-        game.set(leave)
-        assert game.chat()[before].endswith("one Far Sword"), leave
+def test_held_replies_are_shown_before_starting_over():
+    game = new_game()
+    before = len(game.chat())
+    reply(game, "one [item:900 Far Sword]")
+    game.set("SlashCmdList.CLAUDECHAT('reset')")
+    assert game.chat()[before].endswith("one Far Sword")
+
+
+def test_held_replies_survive_a_reload():
+    old = new_game()
+    before = len(old.chat())
+    reply(old, "one [item:900 Far Sword]\n/run ClaudeChat.SellGreys()")
+    old.set("STUB.Fire('PLAYER_LOGOUT')")
+    old.g.STUB.Advance(5)
+    assert len(old.chat()) == before
+    [kept] = old.g.ClaudeChatDB.held.values()
+
+    game = new_game()
+    game.set("LOADED[900] = SERVER[900]")
+    kept = dict(kept.items())
+    other = {"char": "Someone-Else", "text": "not yours"}
+    game.g.ClaudeChatDB.held = game.lua.table_from([game.lua.table_from(kept), game.lua.table_from(other)])
+    before = len(game.chat())
+    for _ in range(2):  # the event comes again after every loading screen
+        game.g.STUB.Fire("PLAYER_ENTERING_WORLD")
+        game.g.STUB.Advance(3)
+    shown = [line for line in game.chat()[before:] if "one " in line or "[Run: " in line or "yours" in line]
+    assert len(shown) == 2 and item(game, 900, "Far Sword") in shown[0] and "[Run: " in shown[1]
+    assert [r.text for r in game.g.ClaudeChatDB.held.values()] == ["not yours"]
+
+
+def test_text_around_a_link_stays_literal():
+    game = new_game()
+    [line] = reply(game, "|cffff0000|Hquest:1|hA|h [item:2512 Rough Arrow] |Hquest:1|hB|h")
+    assert line.endswith("||cffff0000||Hquest:1||hA||h " + item(game, 2512, "Rough Arrow") + " ||Hquest:1||hB||h")
+
+
+def test_every_unloaded_name_is_asked_for_and_waited_for():
+    game = new_game()
+    before = len(game.chat())
+    game.set("C_QuestLog.RequestLoadQuestByID = function(id) REQUESTS = REQUESTS + 1; ASKED = id end")
+    assert reply(game, "[item:900 Far Sword], [quest:77 Far Quest], [item:2512 Rough Arrow]") == []
+    assert game.g.REQUESTS == 2 and game.g.ASKED == 77
+    game.set("LOADED[900] = SERVER[900]")
+    game.g.STUB.Advance(0.3)
+    assert len(game.chat()) == before  # the quest is still missing
+    game.set("QUESTS[77] = 'Far Quest'")
+    game.g.STUB.Advance(0.2)
+    assert game.g.REQUESTS == 2
+    assert game.chat()[before].endswith(
+        item(game, 900, "Far Sword") + ", |cffffff00|Hquest:77:0|h[Far Quest]|h|r, " + item(game, 2512, "Rough Arrow"))
+
+
+def test_owned_items_are_found_in_every_slot_and_bag():
+    game = new_game()
+    game.set("""
+        GetInventoryItemLink = function(_, slot) if slot == 19 then return LINK(51, "Tabard of Flame") end end
+        C_Container.GetContainerNumSlots = function(bag) return bag == 4 and 1 or 0 end
+        C_Container.GetContainerItemInfo = function(bag) return bag == 4 and { hyperlink = LINK(6, "Ring of the Owl") } or nil end
+    """)
+    assert item(game, 51, "Tabard of Flame") in reply(game, "[item:51 Tabard of Flame]")[0]
+    assert item(game, 6, "Ring of the Owl") in reply(game, "[item:6 Ring of the Owl]")[0]
+
+
+def test_a_reply_cannot_keep_the_game_busy():
+    game = new_game()
+    game.set("""
+        READS = 0
+        local read = C_Container.GetContainerItemInfo
+        C_Container.GetContainerItemInfo = function(...) READS = READS + 1; return read(...) end
+        C_Item.DoesItemExistByID = function() return true end
+    """)
+    before = len(game.chat())
+    reply(game, " ".join(f"[item:{n} x{n}]" for n in range(1000, 1400)))
+    game.g.STUB.Advance(2)
+    assert game.g.REQUESTS == 20 and game.g.READS <= 20 * 40 * 17  # 40 slots, looked at again on each poll
+    assert "x1399" in game.chat()[before] and "[item:" not in game.chat()[before]
+    start = time.perf_counter()
+    reply(game, "[item:900 Far Sword]\n[item:1" + " " * 5900 + "x")
+    game.g.STUB.Advance(2)
+    assert time.perf_counter() - start < 0.5
+
+
+def test_names_in_scripts_are_not_looked_up():
+    game = new_game()
+    assert reply(game, "/run print('[item:900 Far Sword]')") and game.g.REQUESTS == 0
+
+
+def test_an_error_while_printing_does_not_stop_the_queue():
+    game = new_game()
+    reply(game, "one [item:900 Far Sword]")
+    reply(game, "two")
+    game.set("ADD = DEFAULT_CHAT_FRAME.AddMessage; DEFAULT_CHAT_FRAME.AddMessage = function() error('boom') end")
+    try:
+        game.g.STUB.Advance(1.6)
+    except Exception:
+        pass  # the stand-in's timers pass errors on; the game's do not
+    game.set("DEFAULT_CHAT_FRAME.AddMessage = ADD")
+    game.g.STUB.Advance(1)
+    assert reply(game, "three")[0].endswith("three")
 
 
 def test_what_the_player_types_is_never_linked():
@@ -173,6 +267,8 @@ def test_markers_survive_tidying():
         assert brain.chat_text("Buy " + written) == "Buy " + marker, written
     for cut in range(1, len(marker)):
         assert brain.chat_text("a" * (6000 - cut) + marker) == "a" * (6000 - cut) + "\n..."
+    script = '/run print("[Claude")'  # whole, though the script after it is cut
+    assert script + "\n..." in brain.chat_text("a" * 5900 + "\n" + script + "\n/run " + "x" * 200)
 
 
 if __name__ == "__main__":
