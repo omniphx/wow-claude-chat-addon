@@ -96,7 +96,8 @@ function CreateFrame(kind, name, parent)
 end
 
 function STUB.Fire(event, ...)
-	for _, frame in ipairs(STUB.events[event] or {}) do
+	-- A copy, since a frame may stop listening while it handles the event.
+	for _, frame in ipairs({ unpack(STUB.events[event] or {}) }) do
 		fire(frame, "OnEvent", event, ...)
 	end
 end

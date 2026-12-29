@@ -114,7 +114,7 @@ local function lookUp(reply)
 	local links, missing, count = {}, {}, 0
 	for line in ((not reply.err and reply.text or "") .. "\n"):gmatch("(.-)\n") do
 		for kind, id, name in (ns.IsScriptLine(line) and "" or line):gmatch(MARKER) do
-			local key = kind .. id .. name
+			local key = kind .. ":" .. id .. " " .. name
 			if links[key] == nil and not missing[key] then
 				count = count + 1
 				local link = count <= MAX_LINKS and findLink(kind, id, name, true)
@@ -140,7 +140,7 @@ local function withLinks(line, links)
 			break
 		end
 		out[#out + 1] = ns.Plain(line:sub(at, from - 1))
-		out[#out + 1] = links[kind .. id .. name]
+		out[#out + 1] = links[kind .. ":" .. id .. " " .. name]
 			or ns.Plain(LINKS[kind:lower()] and strtrim(name) or line:sub(from, to))
 		at = to + 1
 	end
@@ -168,6 +168,7 @@ end
 
 -- Replies held back until their names are loaded, oldest first.
 local held = {}
+local polling = false
 
 local function isReady(entry)
 	for key, marker in pairs(entry.missing) do
@@ -191,7 +192,8 @@ local function release(all)
 end
 
 local function poll()
-	if held[1] then
+	polling = held[1] ~= nil
+	if polling then
 		C_Timer.After(0.1, poll) -- first, so that an error cannot stop the queue
 		release()
 	end
@@ -203,13 +205,32 @@ function ns.ShowReply(reply)
 		return show(reply, links)
 	end
 	held[#held + 1] = { reply = reply, links = links, missing = missing, deadline = GetTime() + LOAD_WAIT }
-	if #held == 1 then
+	if not polling then
+		polling = true
 		C_Timer.After(0.1, poll)
 	end
 end
 
 -- A reply still held at logout or /reload is kept for the next session: the
 -- bridge has already delivered it and will not do so again.
+local function restoreKept()
+	local kept, others = ClaudeChatDB.held, {}
+	if type(kept) ~= "table" then
+		kept = {}
+	end
+	for _, reply in ipairs(kept) do
+		if type(reply) == "table" and reply.char ~= ns.Char() then
+			others[#others + 1] = reply
+		end
+	end
+	ClaudeChatDB.held = #others > 0 and others or nil
+	for _, reply in ipairs(kept) do
+		if type(reply) == "table" and reply.char == ns.Char() then
+			ns.ShowReply(reply)
+		end
+	end
+end
+
 local keeper = CreateFrame("Frame")
 keeper:RegisterEvent("PLAYER_LOGOUT")
 keeper:RegisterEvent("PLAYER_ENTERING_WORLD")
@@ -218,29 +239,18 @@ keeper:SetScript("OnEvent", function(self, event)
 		return
 	end
 	if event == "PLAYER_LOGOUT" then
+		if #held > 0 and type(ClaudeChatDB.held) ~= "table" then
+			ClaudeChatDB.held = {}
+		end
 		for _, entry in ipairs(held) do
-			ClaudeChatDB.held = ClaudeChatDB.held or {}
 			table.insert(ClaudeChatDB.held, { char = ns.Char(), text = entry.reply.text, err = entry.reply.err })
 		end
 		held = {}
-		return
+	else
+		self:UnregisterEvent("PLAYER_ENTERING_WORLD")
+		-- After Window.lua has put the old lines back, or this would come twice.
+		C_Timer.After(2, restoreKept)
 	end
-	self:UnregisterEvent("PLAYER_ENTERING_WORLD")
-	-- After Window.lua has put the old lines back, or this would come twice.
-	C_Timer.After(2, function()
-		local kept, others = ClaudeChatDB.held or {}, {}
-		for _, reply in ipairs(kept) do
-			if reply.char ~= ns.Char() then
-				others[#others + 1] = reply
-			end
-		end
-		ClaudeChatDB.held = #others > 0 and others or nil
-		for _, reply in ipairs(kept) do
-			if reply.char == ns.Char() then
-				ns.ShowReply(reply)
-			end
-		end
-	end)
 end)
 
 local function say(text)
@@ -595,6 +605,7 @@ local function command(msg)
 	elseif lower == "check" then
 		ns.CheckNow()
 	elseif lower == "reset" or lower == "clear" then
+		restoreKept()
 		release(true) -- or they would turn up in the new conversation
 		ns.ForgetLog()
 		ns.Send("reset")

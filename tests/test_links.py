@@ -178,6 +178,49 @@ def test_held_replies_survive_a_reload():
     assert [r.text for r in game.g.ClaudeChatDB.held.values()] == ["not yours"]
 
 
+def test_kept_replies_are_shown_before_starting_over():
+    game = new_game()
+    game.set("ClaudeChatDB.held = { 5, { char = 'Someone-Else' } }")
+    mine = game.lua.table_from({"char": game.ns.Char(), "text": "one [item:900 Far Sword]"})
+    game.lua.eval("function(r) table.insert(ClaudeChatDB.held, r) end")(mine)
+    game.g.STUB.Fire("PLAYER_ENTERING_WORLD")
+    before = len(game.chat())
+    game.g.SlashCmdList["CLAUDECHAT"]("reset")
+    assert game.chat()[before].endswith("one Far Sword")
+    game.g.STUB.Advance(5)
+    assert sum("one Far Sword" in line for line in game.chat()) == 1
+
+
+def test_a_damaged_save_is_ignored():
+    game = new_game()
+    game.set("ClaudeChatDB.held = 'x'")
+    reply(game, "one [item:900 Far Sword]")
+    game.g.STUB.Fire("PLAYER_LOGOUT")
+    assert [r.text for r in game.g.ClaudeChatDB.held.values()] == ["one [item:900 Far Sword]"]
+    game.set("ClaudeChatDB.held = 'x'")
+    game.g.STUB.Fire("PLAYER_ENTERING_WORLD")
+    game.g.STUB.Advance(3)
+    assert game.g.ClaudeChatDB.held is None
+
+
+def test_similar_markers_are_kept_apart():
+    game = new_game()
+    game.set("LOADED[12] = 'Foo'")
+    assert reply(game, "[item:12 Foo] [item:1 2Foo]")[0].endswith(item(game, 12, "Foo") + " 2Foo")
+
+
+def test_only_one_timer_looks_for_names():
+    game = new_game()
+    game.set("TICKS = 0; C_Item.GetItemInfo = function() TICKS = TICKS + 1 end")
+    for n in range(6):
+        reply(game, "[item:900 Far Sword]")
+        game.g.SlashCmdList["CLAUDECHAT"]("reset")
+    reply(game, "[item:900 Far Sword]")
+    game.set("TICKS = 0")
+    game.g.STUB.Advance(1)
+    assert game.g.TICKS <= 11
+
+
 def test_text_around_a_link_stays_literal():
     game = new_game()
     [line] = reply(game, "|cffff0000|Hquest:1|hA|h [item:2512 Rough Arrow] |Hquest:1|hB|h")
