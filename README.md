@@ -81,6 +81,14 @@ until you click it.
 
 Several offers in one reply share a box with a **Run** button each.
 
+### Items and quests
+
+When Claude names an item or quest it knows the id of, the name is a link like
+the ones players post: click it to see the details. If the id turns out to be
+for something else, or the game does not have the name in time, you see the
+plain name instead. To share a link, start a line in another channel first
+(`/s` or `/p`), then shift-click it.
+
 ## How messages travel
 
 Sending: the addon writes the message, encoded, into the game's own log
@@ -174,6 +182,7 @@ the real bridge code, through real screenshot and addon files:
 ```
 uv run --with lupa --with pillow --with mcp python tests/test_all.py
 uv run --with lupa python tests/test_scripts.py
+uv run --with lupa python tests/test_links.py
 ```
 
 They also start the MCP server and call its tools the way a Claude app does.

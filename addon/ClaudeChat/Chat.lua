@@ -16,21 +16,147 @@ local history, historyAt = {}, 0
 -- Printing
 ----------------------------------------------------------------------
 
-local function printLines(prefix, text, r, g, b)
+-- `render` turns a line into chat text; without it the line is shown
+-- literally. `links` is passed on to it.
+local function printLines(prefix, text, r, g, b, render, links)
+	render = render or ns.Plain
 	local first = true
-	for line in (ns.Plain(text) .. "\n"):gmatch("(.-)\r?\n") do
+	for line in (text .. "\n"):gmatch("(.-)\r?\n") do
 		if line:find("%S") then
-			ns.Print((first and prefix or "   ") .. line, r, g, b, true)
+			ns.Print((first and prefix or "   ") .. render(line, links), r, g, b, true)
 			first = false
 		end
 	end
 end
 
-function ns.ShowReply(reply)
+----------------------------------------------------------------------
+-- Item and quest links
+----------------------------------------------------------------------
+
+-- Claude writes [item:2512 Rough Arrow] and [quest:224 In Defense of the
+-- King's Lands]. The addon turns them into the game's own links, so a
+-- click shows the tooltip and shift-click shares it. The link, name and
+-- colour come from the game. If the game's name for that id is not the one
+-- Claude wrote, the id is wrong, and only the name is shown.
+local MARKER = "%[(%a+):(%d+)%s([^%[%]\n]+)%]"
+local MAX_LINKS = 20 -- per reply; the rest are shown as plain names
+local LOAD_WAIT = 1.5 -- seconds to wait for names the game has to look up
+
+local function sameName(a, b)
+	local function plain(name)
+		return (strtrim(name):gsub("\226\128\153", "'"):lower()) -- a curly apostrophe
+	end
+	return a ~= nil and plain(a) == plain(b)
+end
+
+-- The link of an item the player has, which shows its suffix and enchants.
+local function ownedLink(id, name)
+	local function matches(link)
+		link = ns.Clean(link)
+		return type(link) == "string" and tonumber(link:match("|Hitem:(%d+)")) == id
+			and sameName(link:match("%[(.-)%]"), name) and link
+	end
+	for slot = 1, 19 do
+		local link = matches(GetInventoryItemLink("player", slot))
+		if link then
+			return link
+		end
+	end
+	local found
+	ns.EachItem(function(_, _, info)
+		found = found or matches(info.hyperlink)
+	end)
+	return found
+end
+
+-- Each returns the link, false if the id does not belong to that name, or
+-- nil if the game does not have the name yet. `load` asks the game for it.
+local LINKS = {
+	item = function(id, name, load)
+		local link = ownedLink(id, name)
+		if link then
+			return link
+		elseif C_Item.DoesItemExistByID and not C_Item.DoesItemExistByID(id) then
+			return false
+		end
+		local known, itemLink = C_Item.GetItemInfo(id)
+		known, itemLink = ns.Clean(known), ns.Clean(itemLink)
+		if known and itemLink then
+			return sameName(known, name) and itemLink
+		elseif load then
+			C_Item.RequestLoadItemDataByID(id)
+		end
+	end,
+	quest = function(id, name, load)
+		local title = ns.Clean(C_QuestLog.GetTitleForQuestID(id))
+		if title and title ~= "" then
+			-- Level 0 is what Forever expects in a quest link. It works for
+			-- quests that are not in the log, unlike GetQuestLink.
+			return sameName(title, name) and "|cffffff00|Hquest:" .. id .. ":0|h[" .. ns.Plain(title) .. "]|h|r"
+		elseif load then
+			C_QuestLog.RequestLoadQuestByID(id)
+		end
+	end,
+}
+
+local function findLink(kind, id, name, load)
+	local find = LINKS[kind:lower()]
+	if not find or #id > 9 then
+		return false
+	end
+	local ok, link = pcall(find, tonumber(id), name, load)
+	return ok and link -- false after an error, nil while loading
+end
+
+-- Looks up what a reply names. `links` holds the answers by marker, and
+-- `missing` the names the game still has to load.
+local function lookUp(reply)
+	local links, missing, count = {}, {}, 0
+	for line in ((not reply.err and reply.text or "") .. "\n"):gmatch("(.-)\n") do
+		for kind, id, name in (ns.IsScriptLine(line) and "" or line):gmatch(MARKER) do
+			local key = kind .. ":" .. id .. " " .. name
+			if links[key] == nil and not missing[key] then
+				count = count + 1
+				local link = count <= MAX_LINKS and findLink(kind, id, name, true)
+				links[key] = link
+				if link == nil then
+					missing[key] = { kind, id, name }
+				end
+			end
+		end
+	end
+	return links, missing
+end
+
+-- One line of a reply as chat text. Everything but the links is literal.
+local function withLinks(line, links)
+	if ns.IsScriptLine(line) then
+		return ns.Plain(line)
+	end
+	local out, at = {}, 1
+	while true do
+		local from, to, kind, id, name = line:find(MARKER, at)
+		if not from then
+			break
+		end
+		out[#out + 1] = ns.Plain(line:sub(at, from - 1))
+		out[#out + 1] = links[kind .. ":" .. id .. " " .. name]
+			or ns.Plain(LINKS[kind:lower()] and strtrim(name) or line:sub(from, to))
+		at = to + 1
+	end
+	out[#out + 1] = ns.Plain(line:sub(at))
+	return table.concat(out)
+end
+
+----------------------------------------------------------------------
+-- Replies
+----------------------------------------------------------------------
+
+local function show(reply, links)
 	if reply.err then
 		ns.Note(ns.Plain(reply.text or "Something went wrong."))
 	else
-		printLines(ns.Tag() .. " ", reply.text or "", 1, 0.86, 0.76)
+		printLines(ns.Tag() .. " ", reply.text or "", 1, 0.86, 0.76, withLinks, links)
 		-- A problem with a script must not cost the player other replies.
 		local ok, err = pcall(ns.OfferScripts, reply.text or "")
 		if not ok then
@@ -39,6 +165,93 @@ function ns.ShowReply(reply)
 	end
 	ns.AlertWindow()
 end
+
+-- Replies held back until their names are loaded, oldest first.
+local held = {}
+local polling = false
+
+local function isReady(entry)
+	for key, marker in pairs(entry.missing) do
+		local link = findLink(marker[1], marker[2], marker[3])
+		if link ~= nil then
+			entry.links[key], entry.missing[key] = link, nil
+		end
+	end
+	return not next(entry.missing) or GetTime() >= entry.deadline
+end
+
+-- Shows the held replies that are ready, or all of them.
+local function release(all)
+	while held[1] and (all or isReady(held[1])) do
+		local entry = table.remove(held, 1)
+		local ok, err = pcall(show, entry.reply, entry.links)
+		if not ok then
+			ns.Note("Could not show a reply: " .. ns.Plain(tostring(err)))
+		end
+	end
+end
+
+local function poll()
+	polling = held[1] ~= nil
+	if polling then
+		C_Timer.After(0.1, poll) -- first, so that an error cannot stop the queue
+		release()
+	end
+end
+
+function ns.ShowReply(reply)
+	local links, missing = lookUp(reply)
+	if not next(missing) and not held[1] then
+		return show(reply, links)
+	end
+	held[#held + 1] = { reply = reply, links = links, missing = missing, deadline = GetTime() + LOAD_WAIT }
+	if not polling then
+		polling = true
+		C_Timer.After(0.1, poll)
+	end
+end
+
+-- A reply still held at logout or /reload is kept for the next session: the
+-- bridge has already delivered it and will not do so again.
+local function restoreKept()
+	local kept, others = ClaudeChatDB.held, {}
+	if type(kept) ~= "table" then
+		kept = {}
+	end
+	for _, reply in ipairs(kept) do
+		if type(reply) == "table" and reply.char ~= ns.Char() then
+			others[#others + 1] = reply
+		end
+	end
+	ClaudeChatDB.held = #others > 0 and others or nil
+	for _, reply in ipairs(kept) do
+		if type(reply) == "table" and reply.char == ns.Char() then
+			ns.ShowReply(reply)
+		end
+	end
+end
+
+local keeper = CreateFrame("Frame")
+keeper:RegisterEvent("PLAYER_LOGOUT")
+keeper:RegisterEvent("PLAYER_ENTERING_WORLD")
+keeper:SetScript("OnEvent", function(self, event)
+	if type(ClaudeChatDB) ~= "table" then
+		return
+	end
+	if event == "PLAYER_LOGOUT" then
+		if #held > 0 and type(ClaudeChatDB.held) ~= "table" then
+			ClaudeChatDB.held = {}
+		end
+		for _, entry in ipairs(held) do
+			table.insert(ClaudeChatDB.held, { char = ns.Char(), text = entry.reply.text, err = entry.reply.err })
+		end
+		held = {}
+	else
+		self:UnregisterEvent("PLAYER_ENTERING_WORLD")
+		-- After Window.lua has put the old lines back, or this would come twice.
+		C_Timer.After(2, restoreKept)
+	end
+end)
 
 local function say(text)
 	printLines(ns.Tag() .. " |cffbbbbbbYou:|r ", text, 0.8, 0.8, 0.8)
@@ -392,6 +605,8 @@ local function command(msg)
 	elseif lower == "check" then
 		ns.CheckNow()
 	elseif lower == "reset" or lower == "clear" then
+		restoreKept()
+		release(true) -- or they would turn up in the new conversation
 		ns.ForgetLog()
 		ns.Send("reset")
 	elseif lower == "share" then

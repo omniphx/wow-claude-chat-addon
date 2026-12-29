@@ -342,12 +342,17 @@ local function linksWork()
 		and LinkUtil.IsLinkHandlerRegistered("addon")
 end
 
+-- True for a line that holds a script, whatever the script is.
+function ns.IsScriptLine(line)
+	local name = line:match("^%s*/(%a+)%s")
+	name = name and name:lower()
+	return name == "run" or name == "script"
+end
+
 -- Returns the code of a /run line, or nil and, for a /run line that cannot
 -- be offered, the reason.
 local function parse(line)
-	local name = line:match("^%s*/(%a+)%s")
-	name = name and name:lower()
-	if name ~= "run" and name ~= "script" then
+	if not ns.IsScriptLine(line) then
 		return nil
 	end
 	if #line > MAX_CODE then
